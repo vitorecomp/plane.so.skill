@@ -1,0 +1,48 @@
+{
+  "name": "plane-so-skill",
+  "version": "0.1.0",
+  "description": "Plane (plane.so) from the command line and as an agent skill: projects, work items, cycles, modules, comments. Zero dependencies; runs with bunx or npx.",
+  "keywords": [
+    "plane",
+    "plane.so",
+    "project-management",
+    "cli",
+    "agent-skill",
+    "claude-code",
+    "claude-code-plugin"
+  ],
+  "homepage": "https://github.com/vitorecomp/plane.so.skill#readme",
+  "bugs": "https://github.com/vitorecomp/plane.so.skill/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vitorecomp/plane.so.skill.git"
+  },
+  "license": "MIT",
+  "author": "Vitor de Araujo",
+  "type": "module",
+  "bin": {
+    "plane-so-skill": "skills/plane/scripts/plane.mjs"
+  },
+  "exports": "./skills/plane/scripts/plane.mjs",
+  "files": [
+    "skills/",
+    ".claude-plugin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/",
+    "check": "npm run lint && npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}

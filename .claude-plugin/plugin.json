@@ -1,0 +1,14 @@
+{
+  "name": "plane-so",
+  "displayName": "Plane",
+  "version": "0.1.0",
+  "description": "Plane (plane.so) project management from Claude Code: projects, work items, cycles, modules, states, labels and comments through the Plane REST API v2.",
+  "author": {
+    "name": "Vitor de Araujo",
+    "url": "https://github.com/vitorecomp"
+  },
+  "homepage": "https://github.com/vitorecomp/plane.so.skill#readme",
+  "repository": "https://github.com/vitorecomp/plane.so.skill",
+  "license": "MIT",
+  "keywords": ["plane", "plane.so", "project-management", "work-items", "sprints"]
+}

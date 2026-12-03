@@ -1,0 +1,70 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint, typecheck, test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22", "24", "26"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Lint (Biome) and typecheck (tsc --checkJs)
+        if: matrix.node == '24'
+        run: npm run lint && npm run typecheck
+      - run: npm test
+      - name: Smoke test the CLI
+        run: |
+          set -euo pipefail
+          node skills/plane/scripts/plane.mjs --help >/dev/null
+          node skills/plane/scripts/plane.mjs items create --help >/dev/null
+          test "$(node skills/plane/scripts/plane.mjs --version)" = "$(node -p 'require("./package.json").version')"
+          # A usage error exits 2 without touching the network.
+          set +e; node skills/plane/scripts/plane.mjs items get; code=$?; set -e
+          test "$code" = 2
+
+  package:
+    name: Package (npm pack + npx) and Bun
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+      - name: npm pack and run the packed bin through npx
+        run: |
+          set -euo pipefail
+          npm pack --silent
+          tarball="$PWD/$(ls plane-so-skill-*.tgz)"
+          tar -tzf "$tarball"
+          cd "$RUNNER_TEMP"
+          test "$(npx --yes --package "$tarball" plane-so-skill --version)" = "$(node -p "require('$GITHUB_WORKSPACE/package.json').version")"
+      - name: Run under Bun
+        run: |
+          bun skills/plane/scripts/plane.mjs --help >/dev/null
+          bun skills/plane/scripts/plane.mjs --version
+      - name: Plugin manifests are valid JSON with matching versions
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const plugin = require("./.claude-plugin/plugin.json");
+            const market = require("./.claude-plugin/marketplace.json");
+            if (plugin.version !== pkg.version) throw new Error(`plugin.json ${plugin.version} != package.json ${pkg.version}`);
+            if (!market.plugins.some((p) => p.name === plugin.name)) throw new Error("marketplace.json does not list " + plugin.name);
+            console.log("ok", plugin.name, plugin.version);
+          '

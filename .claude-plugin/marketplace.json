@@ -1,0 +1,15 @@
+{
+  "name": "plane-so-skill",
+  "description": "The Plane (plane.so) skill for Claude Code",
+  "owner": {
+    "name": "Vitor de Araujo",
+    "url": "https://github.com/vitorecomp"
+  },
+  "plugins": [
+    {
+      "name": "plane-so",
+      "source": "./",
+      "description": "Plane (plane.so) project management: projects, work items, cycles, modules, states, labels and comments."
+    }
+  ]
+}
