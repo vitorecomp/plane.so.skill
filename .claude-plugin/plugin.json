@@ -1,7 +1,7 @@
 {
   "name": "plane-so",
   "displayName": "Plane",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Plane (plane.so) project management from Claude Code: projects, work items, cycles, modules, states, labels and comments through the Plane REST API v2.",
   "author": {
     "name": "Vitor de Araujo",

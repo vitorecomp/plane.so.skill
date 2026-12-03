@@ -21,7 +21,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 export const DEFAULT_API_URL = "https://api.plane.so";
 const USER_AGENT = `plane-so-skill/${VERSION}`;
 const MAX_ATTEMPTS = 6;

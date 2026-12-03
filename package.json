@@ -1,6 +1,6 @@
 {
   "name": "plane-so-skill",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Plane (plane.so) from the command line and as an agent skill: projects, work items, cycles, modules, comments. Zero dependencies; runs with bunx or npx.",
   "keywords": [
     "plane",
