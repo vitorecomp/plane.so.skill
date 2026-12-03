@@ -3,7 +3,9 @@
 /**
  * plane-so-skill: a zero-dependency CLI for the Plane REST API v2 (Plane Cloud or self-hosted).
  *
- * Projects, states, labels, members, work items, comments, cycles and modules, plus a `raw` escape hatch.
+ * Projects, states, labels, members, work items, comments, links, dependencies, cycles and modules, an
+ * `agent` workflow that turns a Plane project into a work queue for coding agents (next / claim / log /
+ * done / release / plan / status), plus a `raw` escape hatch.
  * Runs on Node.js >= 20 and Bun with no install step, so the same file serves as the npm/bunx binary,
  * the Claude Code plugin skill script and a copied standalone skill.
  *
@@ -11,13 +13,16 @@
  *   PLANE_API_KEY (or PLANE_TOKEN)  personal access token (Plane: Profile settings -> Personal access tokens)
  *   PLANE_WORKSPACE_SLUG            the slug in https://app.plane.so/<slug>/
  *   PLANE_API_URL                   default https://api.plane.so (self-hosted: your instance URL)
+ *   PLANE_AGENT_NAME                default --agent name for the agent commands
  * The .env file is --env-file PATH, else $PLANE_ENV_FILE, else ./.env when present. Only PLANE_* keys are read.
  *
  * Every write supports --dry-run (reads still run, so names resolve, but nothing is sent).
  * The token is never printed.
  */
 
+import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -25,8 +30,9 @@ export const VERSION = "0.1.1";
 export const DEFAULT_API_URL = "https://api.plane.so";
 const USER_AGENT = `plane-so-skill/${VERSION}`;
 const MAX_ATTEMPTS = 6;
+const MAX_OFFSET = 10_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const IDENTIFIER_RE = /^[A-Za-z0-9]{1,12}-\d+$/;
+const IDENTIFIER_RE = /^[A-Za-z0-9]+-\d+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STATE_GROUPS = ["backlog", "unstarted", "started", "completed", "cancelled", "triage"];
 const PRIORITIES = ["urgent", "high", "medium", "low", "none"];
@@ -76,7 +82,18 @@ export function describeBody(body) {
     }
     return parts.length ? parts.join(" | ") : JSON.stringify(b).slice(0, 500);
   }
-  return String(body ?? "").slice(0, 500) || "(empty body)";
+  const text = String(body ?? "");
+  if (/^\s*</.test(text)) {
+    return (
+      text
+        .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200) || "(HTML error page)"
+    );
+  }
+  return text.slice(0, 500) || "(empty body)";
 }
 
 /** @param {string} value */
@@ -98,6 +115,9 @@ export function textToHtml(text) {
   return paragraphs.map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br>")}</p>`).join("");
 }
 
+/** A character for an HTML numeric entity, or the entity as is when out of range. @param {number} n @param {string} raw */
+const codePoint = (n, raw) => (n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : raw);
+
 /** Plane HTML -> readable text (for terminal output only). @param {string | null | undefined} html */
 export function htmlToText(html) {
   if (!html) return "";
@@ -111,6 +131,8 @@ export function htmlToText(html) {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&#(\d+);/g, (raw, n) => codePoint(Number(n), raw))
+    .replace(/&#x([0-9a-f]+);/gi, (raw, n) => codePoint(Number.parseInt(n, 16), raw))
     .replace(/&amp;/g, "&")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -232,6 +254,8 @@ export class PlaneClient {
     this.sleep = opts.sleep ?? realSleep;
     this.log = opts.log ?? ((msg) => process.stderr.write(`${msg}\n`));
     this.requests = 0;
+    /** @type {{status: number, headers: Headers} | null} */
+    this.last = null;
   }
 
   /** Workspace-scoped v2 path. @param {string} suffix */
@@ -286,6 +310,7 @@ export class PlaneClient {
       } catch {
         // keep the raw text
       }
+      this.last = { status: res.status, headers: res.headers };
       if (res.ok) return parsed;
       const again = res.status === 429 || (retryable && res.status >= 500);
       if (again && attempt < MAX_ATTEMPTS) {
@@ -316,7 +341,7 @@ export class PlaneClient {
     /** @type {any[]} */
     const rows = [];
     /** @type {Query} */
-    let q = { per_page: 100, ...query };
+    let q = { per_page: Number.isFinite(limit) ? Math.min(200, Math.max(1, limit)) : 200, ...query };
     for (let page = 0; page < 1000; page++) {
       const data = await this.get(path, q);
       if (Array.isArray(data)) return rows.concat(data).slice(0, limit);
@@ -329,6 +354,12 @@ export class PlaneClient {
           if (!data.has_more || !data.next_cursor) return rows;
           q = { ...q, cursor: data.next_cursor };
         } else if (typeof data.next === "number" || (typeof data.next === "string" && /^\d+$/.test(data.next))) {
+          if (Number(data.next) > MAX_OFFSET) {
+            this.log(
+              `[more] stopped after ${rows.length} rows: Plane's offset pagination ends at ${MAX_OFFSET}; narrow the filters`,
+            );
+            return rows;
+          }
           q = { ...q, offset: Number(data.next) };
         } else if (typeof data.next === "string" && data.next) {
           const next = new URL(data.next, this.apiUrl);
@@ -451,6 +482,17 @@ export class Resolver {
     return this.c.get(this.c.ws(`projects/${project.id}/work-items/${ref}/`), query);
   }
 
+  /** A user id from `me`, a UUID, or a workspace member's email. @param {string} ref */
+  async userId(ref) {
+    if (ref === "me") return (await this.me()).id;
+    if (isUuid(ref)) return ref;
+    if (!ref.includes("@")) throw new UsageError(`not a user: ${ref} (use me, an email or a user id)`);
+    const rows = await this.c.listAll(this.c.ws("members/"), { search: ref, expand: "member" });
+    const found = rows.find((m) => String(m.member?.email ?? "").toLowerCase() === ref.toLowerCase());
+    if (!found) throw new UsageError(`no workspace member with email ${ref}`);
+    return found.member_id ?? found.member?.id;
+  }
+
   /** Work item ids for a list of PROJ-123 / UUID references. @param {string[]} refs @param {string} [projectRef] */
   async workItemIds(refs, projectRef) {
     /** @type {string[]} */
@@ -468,7 +510,8 @@ export class Resolver {
  * @typedef {{type: "string" | "boolean" | "list" | "int", desc: string, required?: boolean, choices?: string[],
  *   noSplit?: boolean}} OptSpec  list options are repeatable and comma-separated unless noSplit
  * @typedef {{json: boolean, out: (s: string) => void, log: (s: string) => void, c: PlaneClient, r: Resolver,
- *   args: string[], opts: Record<string, any>, globals: Record<string, any>}} Ctx
+ *   args: string[], opts: Record<string, any>, globals: Record<string, any>,
+ *   env: Record<string, string | undefined>}} Ctx
  * @typedef {{summary: string, args?: string, minArgs?: number, maxArgs?: number, opts?: Record<string, OptSpec>,
  *   write?: boolean, run: (ctx: Ctx) => Promise<void>}} Command
  */
@@ -538,6 +581,8 @@ export function parseTokens(tokens, spec) {
             .split(",")
             .map((v) => v.trim())
             .filter(Boolean);
+      const bad = def.choices ? items.filter((v) => !def.choices?.includes(v)) : [];
+      if (bad.length) throw new UsageError(`--${name} must be one of: ${def.choices?.join(", ")} (got ${bad.join(", ")})`);
       opts[name] = [...(opts[name] ?? []), ...items];
     } else {
       opts[name] = value;
@@ -678,6 +723,47 @@ const ITEM_FIELDS = {
 /** @param {any} item */
 const itemState = (item) => item.state?.name ?? item.state_id ?? "";
 
+/** @param {any} item */
+const itemKey = (item) => item.identifier ?? item.id;
+
+/** The comments endpoint of a work item. @param {Ctx} ctx @param {any} item */
+const commentsPath = (ctx, item) => ctx.c.ws(`projects/${item.project_id}/work-items/${item.id}/comments/`);
+
+/** A work item's comments, oldest first. @param {Ctx} ctx @param {any} item @param {Query} [query] */
+const listComments = (ctx, item, query = {}) =>
+  ctx.c.listAll(commentsPath(ctx, item), { expand: "actor", order_by: "created_at", ...query });
+
+/**
+ * A work item (fetched with expand=state,labels,assignees,cycle,modules,parent) as readable text.
+ * @param {any} item
+ * @param {any[]} [comments]
+ */
+export function renderItem(item, comments) {
+  const lines = [`${item.identifier}  ${item.name}`, `state: ${itemState(item)}   priority: ${item.priority}   id: ${item.id}`];
+  if (item.assignees?.length)
+    lines.push(`assignees: ${item.assignees.map((/** @type {any} */ a) => a.display_name ?? a.email).join(", ")}`);
+  if (item.labels?.length) lines.push(`labels: ${item.labels.map((/** @type {any} */ l) => l.name).join(", ")}`);
+  if (item.cycle) lines.push(`cycle: ${item.cycle.name}`);
+  if (item.modules?.length) lines.push(`modules: ${item.modules.map((/** @type {any} */ m) => m.name).join(", ")}`);
+  if (item.parent) {
+    // The expanded parent has id, name and sequence_id; parents are almost always in the same project.
+    const prefix = String(item.identifier ?? "").replace(/-\d+$/, "");
+    const key = item.parent.sequence_id != null && prefix ? `${prefix}-${item.parent.sequence_id}` : item.parent.id;
+    lines.push(`parent: ${key} ${item.parent.name ?? ""}`.trimEnd());
+  }
+  if (item.start_date || item.target_date) lines.push(`dates: ${day(item.start_date) || "?"} -> ${day(item.target_date) || "?"}`);
+  if (item.completed_at) lines.push(`completed: ${item.completed_at}`);
+  const text = htmlToText(item.description_html);
+  if (text) lines.push("", text);
+  for (const c of comments ?? []) {
+    lines.push("", `--- ${c.actor?.display_name ?? c.actor_id ?? "?"} ${day(c.created_at)}`, htmlToText(c.comment_html));
+  }
+  return lines.join("\n");
+}
+
+/** Expansions for showing one work item. */
+const ITEM_EXPAND = "state,labels,assignees,cycle,modules,parent";
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
@@ -698,11 +784,24 @@ async function changeCycleItems(ctx, project, cycle, change, allowEnded) {
     const dates = { start_date: cycle.start_date ?? null, end_date: cycle.end_date ?? null };
     const cyclePath = ctx.c.ws(`projects/${project.id}/cycles/${cycle.id}/`);
     await ctx.c.write("PATCH", cyclePath, { start_date: null, end_date: null }, `clear the dates of ended cycle ${cycle.name}`);
+    /** @type {unknown} */
+    let failure;
+    let result;
     try {
-      return await ctx.c.write("POST", path, change, `add ${change.add.length} work item(s) to ${cycle.name}`);
-    } finally {
-      await ctx.c.write("PATCH", cyclePath, dates, `restore the dates of ${cycle.name}`);
+      result = await ctx.c.write("POST", path, change, `add ${change.add.length} work item(s) to ${cycle.name}`);
+    } catch (e) {
+      failure = e;
     }
+    try {
+      await ctx.c.write("PATCH", cyclePath, dates, `restore the dates of ${cycle.name}`);
+    } catch (e) {
+      ctx.log(
+        `[warn] cycle ${cycle.name} is left without dates; restore them with: cycles update ${project.identifier} "${cycle.name}" --start ${day(dates.start_date)} --end ${day(dates.end_date)}`,
+      );
+      failure ??= e;
+    }
+    if (failure) throw failure;
+    return result;
   }
   try {
     return await ctx.c.write("POST", path, change, `${change.add?.length ? "add to" : "remove from"} cycle ${cycle.name}`);
@@ -736,6 +835,555 @@ function assertCycleOpen(cycle, allowEnded) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Links and dependencies
+// ---------------------------------------------------------------------------
+
+const DEPENDENCY_TYPES = ["blocked_by", "blocking", "start_before", "start_after", "finish_before", "finish_after"];
+
+/** @param {Ctx} ctx @param {any} item */
+const itemPath = (ctx, item) => ctx.c.ws(`projects/${item.project_id}/work-items/${item.id}/`);
+/** @param {Ctx} ctx @param {any} item */
+const linksPath = (ctx, item) => `${itemPath(ctx, item)}links/`;
+/** @param {Ctx} ctx @param {any} item */
+const depsPath = (ctx, item) => `${itemPath(ctx, item)}dependencies/`;
+
+/** A short title for GitHub pull request and GitLab merge request URLs, else undefined. @param {string} url */
+export function linkTitle(url) {
+  const gh = /^https:\/\/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(url);
+  if (gh) return `${gh[1]} PR #${gh[2]}`;
+  const gl = /\/([^/]+)\/-\/merge_requests\/(\d+)/.exec(url);
+  if (gl) return `${gl[1]} MR !${gl[2]}`;
+  return undefined;
+}
+
+/**
+ * Attaches URLs to a work item, skipping the ones it already has. Returns the links created.
+ * @param {Ctx} ctx
+ * @param {any} item
+ * @param {string[]} urls
+ * @param {string} [title]
+ */
+async function addLinks(ctx, item, urls, title) {
+  for (const url of urls) if (!/^https?:\/\/\S+$/i.test(url)) throw new UsageError(`not a URL: ${url}`);
+  const existing = new Set((await ctx.c.listAll(linksPath(ctx, item))).map((l) => l.url));
+  /** @type {any[]} */
+  const added = [];
+  for (const url of urls) {
+    if (existing.has(url)) {
+      ctx.log(`[ok] ${itemKey(item)} already links ${url}`);
+      continue;
+    }
+    const res = await ctx.c.write(
+      "POST",
+      linksPath(ctx, item),
+      { url, title: title ?? linkTitle(url) },
+      `link ${url} to ${itemKey(item)}`,
+    );
+    if (res) added.push(res);
+    existing.add(url);
+  }
+  return added;
+}
+
+/**
+ * A work item of this project by UUID (with its state), or just {id} when it is in another project or gone.
+ * @param {Ctx} ctx
+ * @param {string} projectId
+ * @param {string} id
+ */
+async function peekItem(ctx, projectId, id) {
+  try {
+    return await ctx.c.get(ctx.c.ws(`projects/${projectId}/work-items/${id}/`), { expand: "state" });
+  } catch (e) {
+    if (e instanceof PlaneError && e.status === 404) return { id };
+    throw e;
+  }
+}
+
+/** --text, or --file (- for stdin). @param {Record<string, any>} o @param {boolean} required */
+function readText(o, required) {
+  if (o.text !== undefined && o.file !== undefined) throw new UsageError("pass --text or --file, not both");
+  if (o.file !== undefined) return readFileSync(o.file === "-" ? 0 : String(o.file), "utf8");
+  if (o.text !== undefined) return String(o.text);
+  if (required) throw new UsageError("pass --text or --file");
+  return "";
+}
+
+// ---------------------------------------------------------------------------
+// Agent workflow: a Plane project as the work queue of coding agents
+// ---------------------------------------------------------------------------
+//
+// `agent next` ranks the ready work items, `agent claim` takes one, and `agent log`, `agent done` and
+// `agent release` report back. A claim is an ordinary comment whose external_source is MARKER_SOURCE and
+// whose external_id is `claim:<nonce>:<agent>`; `release:` and `done:` markers end it. Plane has no
+// compare-and-swap, so concurrent claims are settled by comment order: the first claim after the latest
+// release/done wins, and the losers withdraw their comment and move on. People see it all in Plane.
+
+/** The external_source of the comments the agent commands write. */
+export const MARKER_SOURCE = "plane-so-skill";
+/** The external_source of the work items `agent plan` creates; external_id is `<plan id>:<item key>`. */
+export const PLAN_SOURCE = "plane-so-skill:plan";
+const OPEN_GROUPS = ["backlog", "unstarted", "started", "triage"];
+const PRIORITY_RANK = /** @type {Record<string, number>} */ ({ urgent: 0, high: 1, medium: 2, low: 3, none: 4 });
+
+/** Nothing for this agent to do: no ready work item, or another agent holds the claim. Exit code 3. */
+export class NothingToDo extends Error {}
+
+/** The agent's name: --agent, else $PLANE_AGENT_NAME, else "agent". @param {Record<string, any>} opts @param {Record<string, string | undefined>} env */
+export function agentName(opts, env) {
+  const name = String(opts.agent ?? env.PLANE_AGENT_NAME ?? "agent").trim();
+  if (!name || name.length > 64 || /[\r\n<>]/.test(name)) {
+    throw new UsageError("the agent name must be 1-64 characters on one line, without < or >");
+  }
+  return name;
+}
+
+/** @param {any} comment @returns {{kind: string, nonce: string, agent: string} | null} */
+export function parseMarker(comment) {
+  if (comment?.external_source !== MARKER_SOURCE || typeof comment.external_id !== "string") return null;
+  const [kind, nonce, ...agent] = comment.external_id.split(":");
+  return kind && nonce ? { kind, nonce, agent: agent.join(":") } : null;
+}
+
+/** Microseconds since the epoch (Date.parse keeps only milliseconds; Plane sends microseconds). @param {unknown} value */
+function micros(value) {
+  const text = String(value ?? "");
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) return 0;
+  const fraction = /\.(\d+)/.exec(text)?.[1] ?? "";
+  return ms * 1000 + Number(`${fraction}000000`.slice(3, 6));
+}
+
+/** Oldest first, ties broken by id, so every agent sees the same order. @param {any[]} rows */
+function sortByCreated(rows) {
+  return [...rows].sort(
+    (a, b) =>
+      micros(a.created_at) - micros(b.created_at) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0),
+  );
+}
+
+/**
+ * The claim in force: the first claim after the latest release/done marker.
+ * @param {any[]} comments
+ * @returns {{agent: string, nonce: string, at: string, comment: any} | null}
+ */
+export function activeClaim(comments) {
+  /** @type {{agent: string, nonce: string, at: string, comment: any} | null} */
+  let active = null;
+  for (const c of sortByCreated(comments)) {
+    const m = parseMarker(c);
+    if (m?.kind === "claim") active ??= { agent: m.agent, nonce: m.nonce, at: c.created_at, comment: c };
+    else if (m?.kind === "release" || m?.kind === "done") active = null;
+  }
+  return active;
+}
+
+/** A work item's agent marker comments. @param {Ctx} ctx @param {any} item */
+async function markerComments(ctx, item) {
+  return (await listComments(ctx, item, { external_source: MARKER_SOURCE })).filter((c) => c.external_source === MARKER_SOURCE);
+}
+
+/** @param {string} agent @param {string} action HTML @param {string} [text] plain text */
+const agentHtml = (agent, action, text) =>
+  `<p>🤖 <strong>${escapeHtml(agent)}</strong> ${action}</p>${text?.trim() ? textToHtml(text) : ""}`;
+
+/**
+ * Comments on a work item as the agent, tagged so the CLI can read the comment back.
+ * @param {Ctx} ctx
+ * @param {any} item
+ * @param {"claim" | "log" | "done" | "release"} kind
+ * @param {string} agent
+ * @param {string} html
+ * @param {string} [nonce]
+ */
+async function postMarker(ctx, item, kind, agent, html, nonce = randomUUID().slice(0, 8)) {
+  const comment = await ctx.c.write(
+    "POST",
+    commentsPath(ctx, item),
+    { comment_html: html, external_source: MARKER_SOURCE, external_id: `${kind}:${nonce}:${agent}` },
+    `${kind} comment on ${itemKey(item)}`,
+  );
+  return { nonce, comment };
+}
+
+/**
+ * A state given by name or id, else the first state, in workflow order, of the first of these groups that
+ * the project has.
+ * @param {Resolver} r
+ * @param {string} pid
+ * @param {string | string[]} groups
+ * @param {string} [ref]
+ */
+async function stateFor(r, pid, groups, ref) {
+  if (ref) return r.named(pid, "states", ref);
+  const all = await r.list(pid, "states");
+  for (const group of [groups].flat()) {
+    const states = all.filter((s) => s.group === group);
+    states.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
+    if (states[0]) return states[0];
+  }
+  throw new UsageError(`the project has no state in the ${[groups].flat().join(" or ")} group; pass --state`);
+}
+
+/**
+ * How long a winning claim waits before it checks again. Plane stamps comments with the server clock before
+ * they commit, so a rival claim stamped earlier can become visible late; the second check settles it before
+ * the work item is touched.
+ */
+const CLAIM_SETTLE_MS = 2000;
+
+/**
+ * Claims a work item: re-reads it, reads the claim markers, posts a claim, checks it won (twice, around a
+ * settle wait), then moves the work item to a started state and adds the token's user to its assignees.
+ * Any failure after the claim comment was posted withdraws it, so no orphan claim locks the work item.
+ * Throws NothingToDo when the work item is closed, changed since it was listed, or held by another agent.
+ * @param {Ctx} ctx
+ * @param {any} listed the work item as listed or fetched (with state expanded)
+ * @param {string} agent
+ * @param {{state?: string, force?: boolean, fromQueue?: boolean}} o
+ */
+async function claimItem(ctx, listed, agent, o) {
+  // Decide on the work item as it is now: a listing can be minutes old.
+  const item = ctx.c.dryRun ? listed : await ctx.c.get(itemPath(ctx, listed), { expand: "state" });
+  const key = itemKey(item);
+  const group = item.state?.group;
+  if ((group === "completed" || group === "cancelled") && !o.force) {
+    throw new NothingToDo(`${key} is already ${group}; pass --force to claim it anyway`);
+  }
+  const sameIds = (/** @type {string[] | undefined} */ a, /** @type {string[] | undefined} */ b) =>
+    [...(a ?? [])].sort().join() === [...(b ?? [])].sort().join();
+  if (o.fromQueue && (item.state_id !== listed.state_id || !sameIds(item.assignee_ids, listed.assignee_ids))) {
+    throw new NothingToDo(`${key} changed since it was listed`);
+  }
+  const current = activeClaim(await markerComments(ctx, item));
+  // Re-claiming your own work item (a resumed session) is a no-op once the claim went through, i.e. the
+  // work item is started. Before that, a claim under the same name may be a parallel agent mid-claim.
+  if (current?.agent === agent && group === "started") {
+    ctx.log(`[ok] ${key} is already claimed by ${agent}`);
+    return;
+  }
+  if (current && !o.force) {
+    throw new NothingToDo(`${key} is claimed by ${current.agent} since ${day(current.at)}; pass --force to take it over`);
+  }
+  if (current) {
+    const from = `<strong>${escapeHtml(current.agent)}</strong>`;
+    await postMarker(ctx, item, "release", agent, agentHtml(agent, `took this work item over from ${from}.`));
+  }
+  const nonce = randomUUID().slice(0, 8);
+  try {
+    await postMarker(ctx, item, "claim", agent, agentHtml(agent, "is working on this."), nonce);
+    if (!ctx.c.dryRun) {
+      for (const wait of [0, CLAIM_SETTLE_MS]) {
+        if (wait) await ctx.c.sleep(wait);
+        const winner = activeClaim(await markerComments(ctx, item));
+        if (winner?.nonce !== nonce) throw new NothingToDo(`${key} was claimed by ${winner?.agent ?? "another agent"} first`);
+      }
+    }
+    const state = await stateFor(ctx.r, item.project_id, "started", o.state);
+    const me = await ctx.r.me();
+    /** @type {Record<string, unknown>} */
+    const body = {};
+    if (state.id !== item.state_id) body.state_id = state.id;
+    const assignees = item.assignee_ids ?? [];
+    if (!assignees.includes(me.id)) body.assignee_ids = [...assignees, me.id];
+    if (Object.keys(body).length)
+      await ctx.c.write("PATCH", itemPath(ctx, item), body, `move ${key} to ${state.name}, assign it`);
+  } catch (e) {
+    if (!ctx.c.dryRun) await withdrawClaim(ctx, item, nonce);
+    throw e;
+  }
+}
+
+/**
+ * Deletes this run's claim comment, found by its nonce (so it works even when the POST's response was lost).
+ * Best effort: a failure is reported, not thrown.
+ * @param {Ctx} ctx
+ * @param {any} item
+ * @param {string} nonce
+ */
+async function withdrawClaim(ctx, item, nonce) {
+  try {
+    for (const c of await markerComments(ctx, item)) {
+      const m = parseMarker(c);
+      if (m?.kind === "claim" && m.nonce === nonce) {
+        await ctx.c.write("DELETE", `${commentsPath(ctx, item)}${c.id}/`, undefined, "withdraw the claim");
+      }
+    }
+  } catch (e) {
+    ctx.log(
+      `[warn] could not withdraw the claim on ${itemKey(item)} (${e instanceof Error ? e.message : e}); run: agent release ${itemKey(item)}`,
+    );
+  }
+}
+
+/** Warns when another agent holds the claim on a work item this agent reports on. @param {Ctx} ctx @param {any} item @param {string} agent */
+async function warnUnlessHolder(ctx, item, agent) {
+  const current = activeClaim(await markerComments(ctx, item));
+  if (current && current.agent !== agent) ctx.log(`[warn] ${itemKey(item)} is claimed by ${current.agent}, not ${agent}`);
+}
+
+/** A claimed work item with its description and comments, for the agent to start from. @param {Ctx} ctx @param {any} item */
+async function showClaimed(ctx, item) {
+  const full = ctx.c.dryRun ? item : await ctx.c.get(itemPath(ctx, item), { expand: ITEM_EXPAND });
+  const comments = await listComments(ctx, full);
+  emit(ctx, { ...full, comments }, () => renderItem(full, comments));
+}
+
+/** Every open (backlog, unstarted, started, triage) work item of a project. @param {Ctx} ctx @param {any} project */
+const openItems = (ctx, project) =>
+  ctx.c.listAll(ctx.c.ws(`projects/${project.id}/work-items/`), {
+    state_group__in: OPEN_GROUPS.join(","),
+    expand: "state,assignees",
+  });
+
+/**
+ * @typedef {{groups: string[], stateId?: string, labelIds?: string[], cycleId?: string, moduleId?: string,
+ *   meId: string, assignee?: "free" | "mine" | "any"}} QueueFilter
+ */
+
+/** @param {string} a @param {string} b */
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The work items an agent could start, best first: in the ready state groups (or state), matching the
+ * label/cycle/module filters, not drafts, not parents of other open work items, and unassigned or
+ * assigned to the token's user (or anyone, with assignee "any"). Ordered by priority, due date, then age.
+ * @param {any[]} open every open work item of the project, with state expanded
+ * @param {QueueFilter} f
+ */
+export function readyQueue(open, f) {
+  const parents = new Set(open.map((i) => i.parent_id).filter(Boolean));
+  return open
+    .filter((i) => {
+      if (i.is_draft || i.archived_at || parents.has(i.id)) return false;
+      if (f.stateId ? i.state_id !== f.stateId : !f.groups.includes(i.state?.group)) return false;
+      const labels = i.label_ids ?? [];
+      if (f.labelIds?.some((l) => !labels.includes(l))) return false;
+      if (f.cycleId && i.cycle_id !== f.cycleId) return false;
+      if (f.moduleId && !(i.module_ids ?? []).includes(f.moduleId)) return false;
+      const assignees = i.assignee_ids ?? [];
+      if (f.assignee === "mine") return assignees.includes(f.meId);
+      if (f.assignee !== "any") return !assignees.length || assignees.includes(f.meId);
+      return true;
+    })
+    .sort(
+      (a, b) =>
+        (PRIORITY_RANK[a.priority] ?? 4) - (PRIORITY_RANK[b.priority] ?? 4) ||
+        cmp(String(a.target_date || "9999"), String(b.target_date || "9999")) ||
+        (Number(a.sequence_id) || 0) - (Number(b.sequence_id) || 0),
+    );
+}
+
+/** The queue filters of `agent next` / `agent status`. @param {Ctx} ctx @param {any} project @returns {Promise<QueueFilter>} */
+async function queueFilter(ctx, project) {
+  const o = ctx.opts;
+  if (o.mine && o.any) throw new UsageError("pass --mine or --any, not both");
+  /** @type {string[]} */
+  const labelIds = [];
+  for (const l of o.label ?? []) labelIds.push((await ctx.r.named(project.id, "labels", l)).id);
+  return {
+    groups: o["state-group"] ?? ["unstarted"],
+    stateId: o["ready-state"] ? (await ctx.r.named(project.id, "states", o["ready-state"])).id : undefined,
+    labelIds,
+    cycleId: o.cycle ? (await ctx.r.named(project.id, "cycles", o.cycle)).id : undefined,
+    moduleId: o.module ? (await ctx.r.named(project.id, "modules", o.module)).id : undefined,
+    meId: (await ctx.r.me()).id,
+    assignee: o.mine ? "mine" : o.any ? "any" : "free",
+  };
+}
+
+/**
+ * The open work items blocking this one. Dependencies on closed work items, or on work items in other
+ * projects, do not block.
+ * @param {Ctx} ctx
+ * @param {any} item
+ * @param {Map<string, any>} openById
+ */
+async function openBlockers(ctx, item, openById) {
+  const deps = await ctx.c.get(depsPath(ctx, item));
+  return (deps?.blocked_by ?? []).map((/** @type {string} */ id) => openById.get(id)).filter(Boolean);
+}
+
+/** A project's work item count for a filter, from total_count (null if the server omits it). @param {Ctx} ctx @param {any} project @param {Query} query */
+async function countItems(ctx, project, query) {
+  const res = await ctx.c.get(ctx.c.ws(`projects/${project.id}/work-items/`), { ...query, per_page: 1, fields: "id" });
+  return typeof res?.total_count === "number" ? res.total_count : null;
+}
+
+/** "45m", "6h", "3d" since a date-time. @param {string | null | undefined} value @param {number} [now] */
+export function ago(value, now = Date.now()) {
+  const ms = now - Date.parse(String(value));
+  if (Number.isNaN(ms)) return "";
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`;
+}
+
+/** A lower-case slug of letters, digits and dashes. @param {unknown} value */
+export const slug = (value) =>
+  String(value ?? "")
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, "")
+    .trim()
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 60);
+
+/**
+ * @typedef {{key: string, name: string, description?: string, priority?: string, state?: string,
+ *   labels: string[], assignees?: string[], estimate?: string, type?: string, start?: string, due?: string,
+ *   depends_on: string[]}} PlanItem
+ * @typedef {{id: string, parent?: string | {name: string, description?: string, priority?: string,
+ *   labels?: string[]}, cycle?: string, module?: string, labels: string[], state?: string, priority?: string,
+ *   assignees?: string[], items: PlanItem[]}} Plan
+ */
+
+/**
+ * Validates and normalizes a plan, before anything is written. A plan is
+ * `{id?, parent?, cycle?, module?, labels?, state?, priority?, assignees?, items: [...]}` or just the items
+ * array. Each item: `{key?, name, description?, priority?, state?, labels?, assignees?, estimate?, type?,
+ * start?, due?, depends_on?: [key | PROJ-123]}`. Keys default to a slug of the name.
+ * @param {unknown} raw parsed JSON
+ * @param {string} fallbackId plan id when the plan has none (the file name)
+ * @returns {Plan}
+ */
+export function parsePlan(raw, fallbackId) {
+  const plan = /** @type {Record<string, any>} */ (Array.isArray(raw) ? { items: raw } : raw);
+  if (!plan || typeof plan !== "object" || !Array.isArray(plan.items) || !plan.items.length) {
+    throw new UsageError("a plan is a JSON object with a non-empty items array, or just that array");
+  }
+  const id = slug(plan.id ?? fallbackId);
+  if (!id) throw new UsageError('the plan needs an "id" (it keeps re-runs from creating duplicates)');
+  /** @param {unknown} v @param {string} where @returns {string[]} */
+  const strings = (v, where) => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !x.trim())) {
+      throw new UsageError(`${where} must be an array of strings`);
+    }
+    return v.map((x) => x.trim());
+  };
+  /** @param {unknown} v @param {string} where */
+  const optional = (v, where) => {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v !== "string" && typeof v !== "number") throw new UsageError(`${where} must be a string`);
+    return String(v);
+  };
+  /** @param {unknown} v @param {string} where */
+  const priority = (v, where) => {
+    const p = optional(v, where);
+    if (p !== undefined && !PRIORITIES.includes(p)) throw new UsageError(`${where} must be one of ${PRIORITIES.join(", ")}`);
+    return p;
+  };
+  /** @param {unknown} v @param {string} where */
+  const date = (v, where) => {
+    const d = optional(v, where);
+    if (d !== undefined && !DATE_RE.test(d)) throw new UsageError(`${where} must be YYYY-MM-DD`);
+    return d;
+  };
+  // Keys first: a dependency names a key of this plan when one matches (even "step-1"), else a work item.
+  const planKeys = new Set(
+    plan.items.map((/** @type {any} */ it) => (it && typeof it === "object" ? slug(it.key ?? it.name) : "")),
+  );
+  /** @param {string} d */
+  const ref = (d) => (planKeys.has(slug(d)) ? slug(d) : isIdentifier(d) ? d.toUpperCase() : slug(d));
+  /** @type {PlanItem[]} */
+  const items = plan.items.map((/** @type {any} */ it, /** @type {number} */ i) => {
+    const where = `items[${i}]`;
+    if (!it || typeof it !== "object" || typeof it.name !== "string" || !it.name.trim()) {
+      throw new UsageError(`${where} needs a "name"`);
+    }
+    const key = slug(it.key ?? it.name);
+    if (!key) throw new UsageError(`${where} needs a "key" made of letters or digits`);
+    return {
+      key,
+      name: it.name.trim(),
+      description: optional(it.description, `${where}.description`),
+      priority: priority(it.priority, `${where}.priority`),
+      state: optional(it.state, `${where}.state`),
+      labels: strings(it.labels, `${where}.labels`),
+      assignees: it.assignees === undefined ? undefined : strings(it.assignees, `${where}.assignees`),
+      estimate: optional(it.estimate, `${where}.estimate`),
+      type: optional(it.type, `${where}.type`),
+      start: date(it.start, `${where}.start`),
+      due: date(it.due, `${where}.due`),
+      depends_on: strings(it.depends_on, `${where}.depends_on`).map(ref),
+    };
+  });
+  const keys = new Set();
+  for (const it of items) {
+    if (keys.has(it.key)) throw new UsageError(`two items have the key "${it.key}"; give them distinct "key" values`);
+    keys.add(it.key);
+  }
+  for (const it of items) {
+    for (const d of it.depends_on) {
+      if (d === it.key) throw new UsageError(`"${it.key}" depends on itself`);
+      if (!keys.has(d) && !isIdentifier(d))
+        throw new UsageError(`"${it.key}" depends on "${d}", which is neither a key in the plan nor a PROJ-123 work item`);
+    }
+  }
+  // Refuse dependency cycles: they would leave every work item in the cycle blocked forever.
+  const byKey = new Map(items.map((it) => [it.key, it]));
+  /** @type {Map<string, "visiting" | "done">} */
+  const seen = new Map();
+  /** @param {string} key @param {string[]} path */
+  const visit = (key, path) => {
+    if (seen.get(key) === "done") return;
+    if (seen.get(key) === "visiting") throw new UsageError(`dependency cycle: ${[...path, key].join(" -> ")}`);
+    seen.set(key, "visiting");
+    for (const d of byKey.get(key)?.depends_on ?? []) if (byKey.has(d)) visit(d, [...path, key]);
+    seen.set(key, "done");
+  };
+  for (const it of items) visit(it.key, []);
+
+  let parent;
+  if (typeof plan.parent === "string") {
+    if (!isIdentifier(plan.parent))
+      throw new UsageError('"parent" must be a work item key like ENG-12, or an object with a name');
+    parent = plan.parent.toUpperCase();
+  } else if (plan.parent !== undefined && plan.parent !== null) {
+    if (typeof plan.parent !== "object" || typeof plan.parent.name !== "string" || !plan.parent.name.trim()) {
+      throw new UsageError('"parent" must be a work item key like ENG-12, or an object with a name');
+    }
+    parent = {
+      name: plan.parent.name.trim(),
+      description: optional(plan.parent.description, "parent.description"),
+      priority: priority(plan.parent.priority, "parent.priority"),
+      labels: strings(plan.parent.labels, "parent.labels"),
+    };
+  }
+  return {
+    id,
+    parent,
+    cycle: optional(plan.cycle, "cycle"),
+    module: optional(plan.module, "module"),
+    labels: strings(plan.labels, "labels"),
+    state: optional(plan.state, "state"),
+    priority: priority(plan.priority, "priority"),
+    assignees: plan.assignees === undefined ? undefined : strings(plan.assignees, "assignees"),
+    items,
+  };
+}
+
+/** Options shared by `agent next` and `agent status`. @type {Record<string, OptSpec>} */
+const QUEUE_OPTS = {
+  label: { type: "list", desc: "Only work items with all of these labels, e.g. agent" },
+  "state-group": { type: "list", desc: "State groups that count as ready (default: unstarted)", choices: STATE_GROUPS },
+  "ready-state": { type: "string", desc: "Only work items in this state, instead of --state-group" },
+  cycle: { type: "string", desc: "Only work items in this cycle" },
+  module: { type: "string", desc: "Only work items in this module" },
+  mine: { type: "boolean", desc: "Only work items assigned to the token's user" },
+  any: { type: "boolean", desc: "Also work items assigned to other people" },
+};
+
+/** @type {Record<string, OptSpec>} */
+const AGENT_OPT = { agent: { type: "string", desc: "Agent name shown in Plane (default: $PLANE_AGENT_NAME, else agent)" } };
+/** @type {Record<string, OptSpec>} */
+const PROJECT_OPT = { project: { type: "string", desc: "Project, when the work item is given by UUID" } };
+
 /** @type {Record<string, Record<string, Command>>} */
 export const COMMANDS = {
   whoami: {
@@ -745,6 +1393,452 @@ export const COMMANDS = {
       async run(ctx) {
         const me = await ctx.r.me();
         emit(ctx, me, () => `${me.display_name ?? ""} <${me.email ?? ""}> ${me.id}`);
+      },
+    },
+  },
+
+  agent: {
+    next: {
+      summary: "The best ready work item (priority, due date, age), skipping blocked ones; --claim takes it",
+      args: "<project>",
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        ...QUEUE_OPTS,
+        count: { type: "int", desc: "How many ready work items to list (default 1)" },
+        claim: { type: "boolean", desc: "Claim the first ready work item; moves on when another agent wins it" },
+        state: { type: "string", desc: "With --claim: the state to move it to (default: the first started state)" },
+        "include-blocked": { type: "boolean", desc: "Do not skip work items blocked by open dependencies" },
+        ...AGENT_OPT,
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        const project = await ctx.r.project(ctx.args[0]);
+        const agent = agentName(o, ctx.env);
+        if (o.count === 0) throw new UsageError("--count must be at least 1");
+        const open = await openItems(ctx, project);
+        const filter = await queueFilter(ctx, project);
+        const openById = new Map(open.map((i) => [i.id, i]));
+        const want = o.claim ? 1 : (o.count ?? 1);
+        /** @type {any[]} */
+        const ready = [];
+        let blocked = 0;
+        let lost = 0;
+        for (const item of readyQueue(open, filter)) {
+          if (ready.length >= want) break;
+          if (!o["include-blocked"]) {
+            const blockers = await openBlockers(ctx, item, openById);
+            if (blockers.length) {
+              blocked++;
+              ctx.log(`[skip] ${item.identifier} is blocked by ${blockers.map(itemKey).join(", ")}`);
+              continue;
+            }
+          }
+          if (!o.claim) {
+            ready.push(item);
+            continue;
+          }
+          try {
+            await claimItem(ctx, item, agent, { ...o, fromQueue: true });
+          } catch (e) {
+            if (!(e instanceof NothingToDo) || ++lost >= 25) throw e;
+            ctx.log(`[skip] ${e.message}`);
+            continue;
+          }
+          if (!ctx.c.dryRun) ctx.log(`[ok] ${agent} claimed ${item.identifier}`);
+          return showClaimed(ctx, item);
+        }
+        if (!ready.length) {
+          const waiting =
+            filter.stateId || filter.groups.includes("backlog") ? 0 : readyQueue(open, { ...filter, groups: ["backlog"] }).length;
+          throw new NothingToDo(
+            `no ready work item in ${project.identifier}` +
+              (blocked ? ` (${blocked} blocked by open dependencies)` : "") +
+              (waiting ? `; ${waiting} matching work item(s) wait in backlog: add --state-group backlog,unstarted` : ""),
+          );
+        }
+        emit(ctx, ready, () =>
+          table(ready, [
+            ["id", (i) => i.identifier],
+            ["priority", (i) => i.priority],
+            ["state", itemState],
+            ["due", (i) => day(i.target_date)],
+            ["name", (i) => i.name],
+          ]),
+        );
+      },
+    },
+    claim: {
+      summary: "Claim a work item for this agent: race-safe; moves it to a started state and assigns it",
+      args: "<work-item>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        state: { type: "string", desc: "State to move it to (default: the first started state)" },
+        force: { type: "boolean", desc: "Take over another agent's claim, or claim a closed work item" },
+        ...PROJECT_OPT,
+        ...AGENT_OPT,
+      },
+      async run(ctx) {
+        const agent = agentName(ctx.opts, ctx.env);
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project, { expand: "state" });
+        await claimItem(ctx, item, agent, ctx.opts);
+        if (!ctx.c.dryRun) ctx.log(`[ok] ${agent} claimed ${item.identifier}`);
+        await showClaimed(ctx, item);
+      },
+    },
+    log: {
+      summary: "Post a progress note on a work item as this agent",
+      args: "<work-item>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        text: { type: "string", desc: "The note, as plain text" },
+        file: { type: "string", desc: "Read the note from a file (- for stdin)" },
+        ...PROJECT_OPT,
+        ...AGENT_OPT,
+      },
+      async run(ctx) {
+        const agent = agentName(ctx.opts, ctx.env);
+        const text = readText(ctx.opts, true);
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        await warnUnlessHolder(ctx, item, agent);
+        await postMarker(ctx, item, "log", agent, agentHtml(agent, "posted an update:", text));
+        if (!ctx.c.dryRun) ctx.log(`[ok] logged on ${item.identifier}`);
+      },
+    },
+    done: {
+      summary: "Finish a work item: attach links (the pull request), move it to a completed state, comment a summary",
+      args: "<work-item>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        text: { type: "string", desc: "Summary of what was done" },
+        file: { type: "string", desc: "Read the summary from a file (- for stdin)" },
+        link: { type: "list", desc: "URL to attach, e.g. the pull request (repeatable)", noSplit: true },
+        state: { type: "string", desc: 'State to move it to (default: the first completed state), e.g. "In Review"' },
+        ...PROJECT_OPT,
+        ...AGENT_OPT,
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        const agent = agentName(o, ctx.env);
+        const text = readText(o, false);
+        const item = await ctx.r.workItem(ctx.args[0], o.project, { expand: "state" });
+        await warnUnlessHolder(ctx, item, agent);
+        const state = await stateFor(ctx.r, item.project_id, "completed", o.state);
+        const urls = o.link ?? [];
+        if (urls.length) await addLinks(ctx, item, urls);
+        const moved = state.id !== item.state_id;
+        if (moved)
+          await ctx.c.write("PATCH", itemPath(ctx, item), { state_id: state.id }, `move ${item.identifier} to ${state.name}`);
+        const list = urls
+          .map((/** @type {string} */ u) => `<li><a href="${escapeHtml(u)}">${escapeHtml(linkTitle(u) ?? u)}</a></li>`)
+          .join("");
+        const action = `finished this work item${moved ? ` and moved it to <strong>${escapeHtml(state.name)}</strong>` : ""}.`;
+        await postMarker(ctx, item, "done", agent, agentHtml(agent, action, text) + (list ? `<ul>${list}</ul>` : ""));
+        if (!ctx.c.dryRun) ctx.log(`[ok] ${item.identifier} is ${state.name}`);
+      },
+    },
+    release: {
+      summary: "Hand a work item back (blocked, unclear): reason comment, moved to backlog (out of the ready queue)",
+      args: "<work-item>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        text: { type: "string", desc: "Why: what is missing, what was tried" },
+        file: { type: "string", desc: "Read the reason from a file (- for stdin)" },
+        state: { type: "string", desc: "State to move it to (default: the first backlog state; Todo puts it back in the queue)" },
+        label: { type: "list", desc: "Labels to add, e.g. blocked (the existing ones stay)" },
+        unassign: { type: "boolean", desc: "Remove the token's user from the assignees" },
+        ...PROJECT_OPT,
+        ...AGENT_OPT,
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        const agent = agentName(o, ctx.env);
+        const text = readText(o, true);
+        const item = await ctx.r.workItem(ctx.args[0], o.project, { expand: "state" });
+        await warnUnlessHolder(ctx, item, agent);
+        // Backlog takes it out of the ready queue, so a `next --claim` loop does not take it straight back.
+        const state = await stateFor(ctx.r, item.project_id, ["backlog", "unstarted"], o.state);
+        /** @type {Record<string, unknown>} */
+        const body = {};
+        if (state.id !== item.state_id) body.state_id = state.id;
+        if (o.label) {
+          const ids = [...(item.label_ids ?? [])];
+          for (const l of o.label) {
+            const id = (await ctx.r.named(item.project_id, "labels", l)).id;
+            if (!ids.includes(id)) ids.push(id);
+          }
+          if (ids.length !== (item.label_ids ?? []).length) body.label_ids = ids;
+        }
+        if (o.unassign) {
+          const me = await ctx.r.me();
+          const assignees = item.assignee_ids ?? [];
+          if (assignees.includes(me.id)) body.assignee_ids = assignees.filter((/** @type {string} */ id) => id !== me.id);
+        }
+        if (Object.keys(body).length) await ctx.c.write("PATCH", itemPath(ctx, item), body, `release ${item.identifier}`);
+        const action = `released this work item${state.id !== item.state_id ? ` back to <strong>${escapeHtml(state.name)}</strong>` : ""}.`;
+        await postMarker(ctx, item, "release", agent, agentHtml(agent, action, text));
+        if (!ctx.c.dryRun) ctx.log(`[ok] released ${item.identifier} (${state.name})`);
+      },
+    },
+    status: {
+      summary: "Board overview: counts by state group, work in progress (stale flagged), what is up next",
+      args: "<project>",
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        ...QUEUE_OPTS,
+        next: { type: "int", desc: "How many upcoming work items to show (default 5)" },
+        "stale-hours": { type: "int", desc: "Flag work in progress not updated for this many hours (default 24)" },
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        const project = await ctx.r.project(ctx.args[0]);
+        const open = await openItems(ctx, project);
+        const filter = await queueFilter(ctx, project);
+        /** @type {Record<string, number | null>} */
+        const counts = { triage: 0, backlog: 0, unstarted: 0, started: 0 };
+        for (const i of open) {
+          const group = i.state?.group;
+          if (group in counts) counts[group] = (counts[group] ?? 0) + 1;
+        }
+        counts.completed = await countItems(ctx, project, { state_group: "completed" });
+        counts.cancelled = await countItems(ctx, project, { state_group: "cancelled" });
+        const staleMs = (o["stale-hours"] ?? 24) * 3_600_000;
+        const now = Date.now();
+        const wip = open
+          .filter((i) => i.state?.group === "started")
+          .sort((a, b) => cmp(String(a.updated_at ?? ""), String(b.updated_at ?? "")))
+          .map((i) => ({ ...i, stale: now - Date.parse(i.updated_at) > staleMs }));
+        const openById = new Map(open.map((i) => [i.id, i]));
+        /** @type {any[]} */
+        const next = [];
+        for (const i of readyQueue(open, filter).slice(0, o.next ?? 5)) {
+          next.push({ ...i, blocked_by: (await openBlockers(ctx, i, openById)).map(itemKey) });
+        }
+        const data = {
+          project: { id: project.id, identifier: project.identifier, name: project.name },
+          counts,
+          in_progress: wip,
+          up_next: next,
+        };
+        emit(ctx, data, () => {
+          const tally = Object.entries(counts)
+            .filter(([group, n]) => n !== 0 || group !== "triage")
+            .map(([group, n]) => `${group} ${n ?? "?"}`)
+            .join(" · ");
+          /** @param {any} i */
+          const who = (i) => (i.assignees ?? []).map((/** @type {any} */ a) => a.display_name ?? a.email).join(", ") || "-";
+          return [
+            `${project.identifier}  ${project.name}`,
+            tally,
+            "",
+            `In progress (${wip.length})`,
+            wip.length
+              ? table(wip, [
+                  ["id", (i) => i.identifier],
+                  ["state", itemState],
+                  ["assignees", who],
+                  ["updated", (i) => `${ago(i.updated_at, now)}${i.stale ? " stale" : ""}`],
+                  ["name", (i) => i.name],
+                ])
+              : "  nothing",
+            "",
+            `Up next (${next.length})`,
+            next.length
+              ? table(next, [
+                  ["id", (i) => i.identifier],
+                  ["priority", (i) => i.priority],
+                  ["due", (i) => day(i.target_date)],
+                  ["blocked by", (i) => i.blocked_by.join(", ")],
+                  ["name", (i) => i.name],
+                ])
+              : "  nothing ready",
+          ].join("\n");
+        });
+      },
+    },
+    plan: {
+      summary: "Create work items from a JSON plan: dependencies, parent, cycle, module; re-runs skip what exists",
+      args: "<project>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        file: { type: "string", desc: "The plan, as JSON (- for stdin); see the skill docs for the format", required: true },
+      },
+      async run(ctx) {
+        const project = await ctx.r.project(ctx.args[0]);
+        const pid = project.id;
+        const file = String(ctx.opts.file);
+        let raw;
+        try {
+          raw = JSON.parse(readFileSync(file === "-" ? 0 : file, "utf8"));
+        } catch (e) {
+          throw new UsageError(`cannot read the plan ${file}: ${e instanceof Error ? e.message : e}`);
+        }
+        const plan = parsePlan(raw, file === "-" ? "" : basename(file).replace(/\.[^.]*$/, ""));
+        /** @param {string} key */
+        const extId = (key) => `${plan.id}:${key}`;
+
+        // Resolve every name first, so a typo fails before anything is written.
+        const cycle = plan.cycle ? await ctx.r.named(pid, "cycles", plan.cycle) : null;
+        assertCycleOpen(cycle, false);
+        const mod = plan.module ? await ctx.r.named(pid, "modules", plan.module) : null;
+        const labelNames = new Set([...plan.labels, ...plan.items.flatMap((it) => it.labels)]);
+        if (plan.parent && typeof plan.parent === "object") for (const l of plan.parent.labels ?? []) labelNames.add(l);
+        for (const l of labelNames) await ctx.r.named(pid, "labels", l);
+        for (const s of new Set([plan.state, ...plan.items.map((it) => it.state)])) if (s) await ctx.r.named(pid, "states", s);
+        // Work items without a state start in the first unstarted state, so agents see them as ready.
+        const readyState = await stateFor(ctx.r, pid, "unstarted").catch(() => null);
+        /** @type {Map<string, string>} */
+        const outside = new Map();
+        const keys = new Set(plan.items.map((it) => it.key));
+        for (const d of new Set(plan.items.flatMap((it) => it.depends_on).filter((d) => !keys.has(d)))) {
+          try {
+            outside.set(d, (await ctx.r.workItem(d)).id);
+          } catch (e) {
+            if (e instanceof PlaneError && e.status === 404) {
+              throw new UsageError(`the plan depends on ${d}, which is neither a key in the plan nor an existing work item`);
+            }
+            throw e;
+          }
+        }
+
+        // Archived work items count too: a finished, auto-archived step must not be planned again.
+        const listPlanned = async () => {
+          const path = ctx.c.ws(`projects/${pid}/work-items/`);
+          const rows = [
+            ...(await ctx.c.listAll(path, { external_source: PLAN_SOURCE })),
+            ...(await ctx.c.listAll(path, { external_source: PLAN_SOURCE, archived: "only" })),
+          ];
+          return new Map(
+            rows
+              .filter((i) => i.external_source === PLAN_SOURCE && String(i.external_id ?? "").startsWith(`${plan.id}:`))
+              .map((i) => [String(i.external_id), i]),
+          );
+        };
+        let existing = await listPlanned();
+
+        let parentKey = typeof plan.parent === "string" ? (await ctx.r.workItem(plan.parent)).identifier : undefined;
+        if (plan.parent && typeof plan.parent === "object") {
+          const found = existing.get(extId("_parent"));
+          if (found) parentKey = found.identifier;
+          else {
+            const body = await workItemBody(
+              {
+                name: plan.parent.name,
+                description: plan.parent.description,
+                priority: plan.parent.priority ?? plan.priority,
+                label: plan.parent.labels?.length ? plan.parent.labels : undefined,
+                "external-id": extId("_parent"),
+                "external-source": PLAN_SOURCE,
+              },
+              ctx.r,
+            );
+            const created = await ctx.c.write(
+              "POST",
+              ctx.c.ws(`projects/${pid}/work-items/`),
+              body,
+              `create the parent ${plan.parent.name}`,
+            );
+            parentKey = created?.identifier ?? "<parent>";
+          }
+        }
+
+        const missing = plan.items.filter((it) => !existing.has(extId(it.key)));
+        /** @type {Record<string, unknown>[]} */
+        const bodies = [];
+        for (const it of missing) {
+          const labels = [...new Set([...plan.labels, ...it.labels])];
+          const body = await workItemBody(
+            {
+              name: it.name,
+              description: it.description,
+              priority: it.priority ?? plan.priority,
+              state: it.state ?? plan.state,
+              label: labels.length ? labels : undefined,
+              assignee: it.assignees ?? plan.assignees,
+              estimate: it.estimate,
+              type: it.type,
+              start: it.start,
+              due: it.due,
+              parent: parentKey,
+              "external-id": extId(it.key),
+              "external-source": PLAN_SOURCE,
+            },
+            ctx.r,
+          );
+          if (body.state === undefined && body.state_id === undefined && readyState) body.state_id = readyState.id;
+          bodies.push(body);
+        }
+        for (let i = 0; i < bodies.length; i += 50) {
+          const chunk = bodies.slice(i, i + 50);
+          const res = await ctx.c.write(
+            "POST",
+            ctx.c.ws(`projects/${pid}/work-items/bulk-create/`),
+            { items: chunk, all_or_none: true },
+            `create ${chunk.length} work item(s) in ${project.identifier}`,
+          );
+          if (res && Number(res.failed) > 0) throw new PlaneError(409, "POST", "bulk-create", res);
+        }
+        if (missing.length && !ctx.c.dryRun) existing = await listPlanned();
+
+        /** @param {string} key */
+        const planned = (key) => existing.get(extId(key)) ?? { id: `<${key}>`, identifier: `<${key}>`, project_id: pid };
+        for (const it of plan.items) {
+          if (!it.depends_on.length) continue;
+          const ids = it.depends_on.map((d) => outside.get(d) ?? planned(d).id);
+          await ctx.c.write(
+            "POST",
+            depsPath(ctx, planned(it.key)),
+            { relation_type: "blocked_by", work_item_ids: ids },
+            `${planned(it.key).identifier} blocked by ${it.depends_on.map((d) => (outside.has(d) ? d : planned(d).identifier)).join(", ")}`,
+          );
+        }
+        // Membership is checked on every run, so a run cut short is repaired by the next one. Work items
+        // already in another cycle stay there (people move work between cycles).
+        const all = plan.items.map((it) => planned(it.key)).filter((i) => !i.archived_at);
+        const toCycle = all.filter((i) => !i.cycle_id).map((i) => i.id);
+        if (cycle && toCycle.length) await changeCycleItems(ctx, project, cycle, { add: toCycle }, false);
+        const toModule = mod ? all.filter((i) => !(i.module_ids ?? []).includes(mod.id)).map((i) => i.id) : [];
+        if (mod && toModule.length) {
+          await ctx.c.write(
+            "POST",
+            ctx.c.ws(`projects/${pid}/modules/${mod.id}/work-items/`),
+            { add: toModule },
+            `add to module ${mod.name}`,
+          );
+        }
+
+        const isNew = new Set(missing.map((it) => it.key));
+        const rows = plan.items.map((it) => ({
+          key: it.key,
+          identifier: planned(it.key).identifier,
+          id: planned(it.key).id,
+          status: isNew.has(it.key) ? (ctx.c.dryRun ? "would create" : "created") : "exists",
+          depends_on: it.depends_on,
+          name: it.name,
+        }));
+        emit(ctx, { plan: plan.id, parent: parentKey ?? null, items: rows }, () =>
+          [
+            `plan ${plan.id} in ${project.identifier}${parentKey ? ` under ${parentKey}` : ""}: ${missing.length} new, ${plan.items.length - missing.length} existing`,
+            table(rows, [
+              ["id", (r) => r.identifier],
+              ["key", (r) => r.key],
+              ["status", (r) => r.status],
+              ["blocked by", (r) => r.depends_on.join(", ")],
+              ["name", (r) => r.name],
+            ]),
+          ].join("\n"),
+        );
       },
     },
   },
@@ -998,9 +2092,9 @@ export const COMMANDS = {
       maxArgs: 1,
       opts: {
         state: { type: "string", desc: "State name or id" },
-        "state-group": { type: "string", desc: STATE_GROUPS.join(", "), choices: STATE_GROUPS },
-        priority: { type: "string", desc: PRIORITIES.join(", "), choices: PRIORITIES },
-        assignee: { type: "string", desc: "User id or me" },
+        "state-group": { type: "list", desc: `${STATE_GROUPS.join(", ")} (comma-separated for several)`, choices: STATE_GROUPS },
+        priority: { type: "list", desc: `${PRIORITIES.join(", ")} (comma-separated for several)`, choices: PRIORITIES },
+        assignee: { type: "string", desc: "me, an email or a user id" },
         label: { type: "string", desc: "Label name or id" },
         cycle: { type: "string", desc: "Cycle name or id" },
         module: { type: "string", desc: "Module name or id" },
@@ -1013,16 +2107,22 @@ export const COMMANDS = {
         const project = await ctx.r.project(ctx.args[0]);
         const o = ctx.opts;
         /** @type {Query} */
-        const query = { expand: "state", search: o.search, priority: o.priority, state_group: o["state-group"] };
+        const query = {
+          expand: "state",
+          search: o.search,
+          priority__in: o.priority?.join(","),
+          state_group__in: o["state-group"]?.join(","),
+        };
         if (o.state) query.state_id = (await ctx.r.named(project.id, "states", o.state)).id;
         if (o.label) query.label_id = (await ctx.r.named(project.id, "labels", o.label)).id;
         if (o.cycle) query.cycle_id = (await ctx.r.named(project.id, "cycles", o.cycle)).id;
         if (o.module) query.module_id = (await ctx.r.named(project.id, "modules", o.module)).id;
-        if (o.assignee) query.assignee_id = o.assignee === "me" ? (await ctx.r.me()).id : o.assignee;
+        if (o.assignee) query.assignee_id = await ctx.r.userId(o.assignee);
         if (o.parent) query.parent_id = isUuid(o.parent) ? o.parent : (await ctx.r.workItem(o.parent)).id;
         if (o.archived) query.archived = "only";
         const limit = o.limit === 0 ? Number.POSITIVE_INFINITY : (o.limit ?? 100);
         const rows = await ctx.c.listAll(ctx.c.ws(`projects/${project.id}/work-items/`), query, limit);
+        if (rows.length === limit) ctx.log(`[more] showing the first ${limit}; pass --limit 0 for all`);
         emit(ctx, rows, () =>
           table(rows, [
             ["id", (i) => i.identifier ?? `${project.identifier}-${i.sequence_id}`],
@@ -1044,33 +2144,9 @@ export const COMMANDS = {
         comments: { type: "boolean", desc: "Also show the comments" },
       },
       async run(ctx) {
-        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project, {
-          expand: "state,labels,assignees,cycle,modules,parent",
-        });
-        const comments = ctx.opts.comments
-          ? await ctx.c.listAll(ctx.c.ws(`projects/${item.project_id}/work-items/${item.id}/comments/`), { expand: "actor" })
-          : undefined;
-        emit(ctx, comments ? { ...item, comments } : item, () => {
-          const lines = [
-            `${item.identifier}  ${item.name}`,
-            `state: ${itemState(item)}   priority: ${item.priority}   id: ${item.id}`,
-          ];
-          if (item.assignees?.length)
-            lines.push(`assignees: ${item.assignees.map((/** @type {any} */ a) => a.display_name ?? a.email).join(", ")}`);
-          if (item.labels?.length) lines.push(`labels: ${item.labels.map((/** @type {any} */ l) => l.name).join(", ")}`);
-          if (item.cycle) lines.push(`cycle: ${item.cycle.name}`);
-          if (item.modules?.length) lines.push(`modules: ${item.modules.map((/** @type {any} */ m) => m.name).join(", ")}`);
-          if (item.parent) lines.push(`parent: ${item.parent.identifier ?? item.parent.id} ${item.parent.name ?? ""}`);
-          if (item.start_date || item.target_date)
-            lines.push(`dates: ${day(item.start_date) || "?"} -> ${day(item.target_date) || "?"}`);
-          if (item.completed_at) lines.push(`completed: ${item.completed_at}`);
-          const text = htmlToText(item.description_html);
-          if (text) lines.push("", text);
-          for (const c of comments ?? []) {
-            lines.push("", `--- ${c.actor?.display_name ?? c.actor_id ?? "?"} ${day(c.created_at)}`, htmlToText(c.comment_html));
-          }
-          return lines.join("\n");
-        });
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project, { expand: ITEM_EXPAND });
+        const comments = ctx.opts.comments ? await listComments(ctx, item) : undefined;
+        emit(ctx, comments ? { ...item, comments } : item, () => renderItem(item, comments));
       },
     },
     create: {
@@ -1090,11 +2166,13 @@ export const COMMANDS = {
         const project = await ctx.r.project(ctx.args[0]);
         const o = ctx.opts;
         if (o["external-id"] && o["external-source"]) {
-          const [existing] = await ctx.c.listAll(
-            ctx.c.ws(`projects/${project.id}/work-items/`),
-            { external_id: o["external-id"], external_source: o["external-source"] },
-            1,
-          );
+          const existing = (
+            await ctx.c.listAll(
+              ctx.c.ws(`projects/${project.id}/work-items/`),
+              { external_id: o["external-id"], external_source: o["external-source"] },
+              50,
+            )
+          ).find((i) => i.external_id === o["external-id"] && i.external_source === o["external-source"]);
           if (existing) {
             ctx.log(`[ok] ${existing.identifier} already exists for ${o["external-source"]}:${o["external-id"]}`);
             if (ctx.json) ctx.out(JSON.stringify(existing, null, 2));
@@ -1123,6 +2201,42 @@ export const COMMANDS = {
           );
         }
         if (created) emit(ctx, created, () => `[ok] created ${created.identifier ?? created.id}: ${created.name}`);
+      },
+    },
+    upsert: {
+      summary: "Create, or update, the work item with this --external-source/--external-id pair (for syncs)",
+      args: "<project>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        ...ITEM_FIELDS,
+        name: { type: "string", desc: "Title", required: true },
+        "external-id": { type: "string", desc: "Your system's id for this work item", required: true },
+        "external-source": { type: "string", desc: "Your system's name, e.g. github", required: true },
+        module: { type: "list", desc: "Module names or ids; replaces the work item's modules (repeatable)" },
+      },
+      async run(ctx) {
+        const project = await ctx.r.project(ctx.args[0]);
+        const o = ctx.opts;
+        const body = await workItemBody(o, ctx.r);
+        if (o.cycle !== undefined)
+          body.cycle_id = o.cycle === "none" ? null : (await ctx.r.named(project.id, "cycles", o.cycle)).id;
+        if (o.module !== undefined) {
+          /** @type {string[]} */
+          const ids = [];
+          for (const m of o.module) ids.push((await ctx.r.named(project.id, "modules", m)).id);
+          body.module_ids = ids;
+        }
+        const res = await ctx.c.write(
+          "POST",
+          ctx.c.ws(`projects/${project.id}/work-items/upsert/`),
+          body,
+          `upsert ${o["external-source"]}:${o["external-id"]} in ${project.identifier}`,
+        );
+        if (!res) return;
+        const how = ctx.c.last?.headers.get("x-plane-upsert") ?? (ctx.c.last?.status === 201 ? "created" : "updated");
+        emit(ctx, res, () => `[ok] ${how} ${res.identifier ?? res.id}: ${res.name}`);
       },
     },
     update: {
@@ -1222,9 +2336,7 @@ export const COMMANDS = {
       opts: { project: { type: "string", desc: "Project, when the work item is given by UUID" } },
       async run(ctx) {
         const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
-        const rows = await ctx.c.listAll(ctx.c.ws(`projects/${item.project_id}/work-items/${item.id}/comments/`), {
-          expand: "actor",
-        });
+        const rows = await listComments(ctx, item);
         emit(ctx, rows, () =>
           table(rows, [
             ["date", (c) => day(c.created_at)],
@@ -1252,13 +2364,133 @@ export const COMMANDS = {
         if (given.length !== 1) throw new UsageError("pass exactly one of --text, --file, --html");
         const html = o.html ?? textToHtml(o.text ?? readFileSync(o.file === "-" ? 0 : String(o.file), "utf8"));
         const item = await ctx.r.workItem(ctx.args[0], o.project);
-        const res = await ctx.c.write(
-          "POST",
-          ctx.c.ws(`projects/${item.project_id}/work-items/${item.id}/comments/`),
-          { comment_html: html },
-          `comment on ${item.identifier}`,
-        );
+        const res = await ctx.c.write("POST", commentsPath(ctx, item), { comment_html: html }, `comment on ${item.identifier}`);
         if (res) emit(ctx, res, () => `[ok] commented on ${item.identifier}`);
+      },
+    },
+  },
+
+  links: {
+    list: {
+      summary: "List a work item's links",
+      args: "<work-item>",
+      minArgs: 1,
+      maxArgs: 1,
+      opts: { project: { type: "string", desc: "Project, when the work item is given by UUID" } },
+      async run(ctx) {
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        const rows = await ctx.c.listAll(linksPath(ctx, item));
+        emit(ctx, rows, () =>
+          table(rows, [
+            ["title", (l) => l.title ?? ""],
+            ["url", (l) => l.url],
+            ["id", (l) => l.id],
+          ]),
+        );
+      },
+    },
+    add: {
+      summary: "Attach a link (pull request, doc, build) to a work item; an existing URL is skipped",
+      args: "<work-item> <url>",
+      write: true,
+      minArgs: 2,
+      maxArgs: 2,
+      opts: {
+        title: { type: "string", desc: "Display title (default: derived for GitHub/GitLab pull requests)" },
+        project: { type: "string", desc: "Project, when the work item is given by UUID" },
+      },
+      async run(ctx) {
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        const [added] = await addLinks(ctx, item, [ctx.args[1]], ctx.opts.title);
+        if (added) emit(ctx, added, () => `[ok] linked ${ctx.args[1]} to ${item.identifier}`);
+      },
+    },
+    remove: {
+      summary: "Remove a link from a work item (by link id or URL)",
+      args: "<work-item> <link>",
+      write: true,
+      minArgs: 2,
+      maxArgs: 2,
+      opts: { project: { type: "string", desc: "Project, when the work item is given by UUID" } },
+      async run(ctx) {
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        const ref = ctx.args[1];
+        const link = (await ctx.c.listAll(linksPath(ctx, item))).find((l) => l.id === ref || l.url === ref);
+        if (!link) throw new UsageError(`${item.identifier} has no link ${ref}`);
+        await ctx.c.write("DELETE", `${linksPath(ctx, item)}${link.id}/`, undefined, `remove link ${link.url}`);
+        if (!ctx.c.dryRun) ctx.log(`[ok] removed ${link.url} from ${item.identifier}`);
+      },
+    },
+  },
+
+  deps: {
+    list: {
+      summary: "Show what blocks a work item and what it blocks",
+      args: "<work-item>",
+      minArgs: 1,
+      maxArgs: 1,
+      opts: { project: { type: "string", desc: "Project, when the work item is given by UUID" } },
+      async run(ctx) {
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        const deps = await ctx.c.get(depsPath(ctx, item));
+        /** @type {Record<string, any[]>} */
+        const shown = {};
+        for (const kind of DEPENDENCY_TYPES) {
+          shown[kind] = [];
+          for (const id of deps?.[kind] ?? []) shown[kind].push(await peekItem(ctx, item.project_id, id));
+        }
+        emit(ctx, shown, () => {
+          const lines = DEPENDENCY_TYPES.filter((k) => shown[k].length).map(
+            (k) => `${k}: ${shown[k].map((d) => (d.identifier ? `${d.identifier} (${itemState(d)})` : d.id)).join(", ")}`,
+          );
+          return lines.length ? lines.join("\n") : `${item.identifier} has no dependencies`;
+        });
+      },
+    },
+    add: {
+      summary: "Add dependencies: --blocked-by items must finish first; --blocks items wait for this one",
+      args: "<work-item>",
+      write: true,
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        "blocked-by": { type: "list", desc: "Work items that block this one (PROJ-123, repeatable or comma-separated)" },
+        blocks: { type: "list", desc: "Work items this one blocks" },
+        project: { type: "string", desc: "Project, when the work item is given by UUID" },
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        if (!o["blocked-by"] && !o.blocks) throw new UsageError("pass --blocked-by and/or --blocks");
+        const item = await ctx.r.workItem(ctx.args[0], o.project);
+        for (const [option, relation] of /** @type {const} */ ([
+          ["blocked-by", "blocked_by"],
+          ["blocks", "blocking"],
+        ])) {
+          if (!o[option]) continue;
+          const ids = await ctx.r.workItemIds(o[option], item.project_id);
+          if (ids.includes(item.id)) throw new UsageError(`${item.identifier} cannot depend on itself`);
+          await ctx.c.write(
+            "POST",
+            depsPath(ctx, item),
+            { relation_type: relation, work_item_ids: ids },
+            `${item.identifier} ${relation.replace("_", " ")} ${o[option].join(", ")}`,
+          );
+        }
+        if (!ctx.c.dryRun) ctx.log(`[ok] updated the dependencies of ${item.identifier}`);
+      },
+    },
+    remove: {
+      summary: "Remove the dependency between two work items (either direction)",
+      args: "<work-item> <other-work-item>",
+      write: true,
+      minArgs: 2,
+      maxArgs: 2,
+      opts: { project: { type: "string", desc: "Project, when the work items are given by UUID" } },
+      async run(ctx) {
+        const item = await ctx.r.workItem(ctx.args[0], ctx.opts.project);
+        const [other] = await ctx.r.workItemIds([ctx.args[1]], item.project_id);
+        await ctx.c.write("DELETE", `${depsPath(ctx, item)}${other}/`, undefined, `remove ${item.identifier} <-> ${ctx.args[1]}`);
+        if (!ctx.c.dryRun) ctx.log(`[ok] removed the dependency between ${item.identifier} and ${ctx.args[1]}`);
       },
     },
   },
@@ -1328,6 +2560,7 @@ export const COMMANDS = {
         description: { type: "string", desc: "Description" },
         timezone: { type: "string", desc: "IANA time zone for the dates, e.g. Europe/London" },
         items: { type: "list", desc: "Work items to add (PROJ-123, repeatable or comma-separated)" },
+        "allow-ended": { type: "boolean", desc: "Existing ended cycle: clear its dates, add the items, restore them" },
       },
       async run(ctx) {
         const project = await ctx.r.project(ctx.args[0]);
@@ -1341,6 +2574,7 @@ export const COMMANDS = {
         const ids = o.items ? await ctx.r.workItemIds(o.items, project.id) : [];
         if (cycle) {
           ctx.log(`[ok] cycle ${cycle.name} already exists (${cycle.id})`);
+          if (ids.length) assertCycleOpen(cycle, Boolean(o["allow-ended"]));
         } else {
           // Plane refuses new items in a cycle whose end date has passed: create it undated, fill it, then date it.
           const pastWithItems = ids.length && dates.end_date && Date.parse(dates.end_date) < Date.now();
@@ -1349,14 +2583,36 @@ export const COMMANDS = {
           if (!pastWithItems) Object.assign(body, dates);
           cycle = await ctx.c.write("POST", ctx.c.ws(`projects/${project.id}/cycles/`), body, `create cycle ${name}`);
           cycle ??= { id: "<new-cycle-id>", name };
-          if (ids.length) await changeCycleItems(ctx, project, cycle, { add: ids }, false);
-          if (pastWithItems) {
-            await ctx.c.write("PATCH", ctx.c.ws(`projects/${project.id}/cycles/${cycle.id}/`), dates, `set the dates of ${name}`);
+          try {
+            if (ids.length) await changeCycleItems(ctx, project, cycle, { add: ids }, false);
+          } finally {
+            if (pastWithItems) {
+              await ctx.c.write(
+                "PATCH",
+                ctx.c.ws(`projects/${project.id}/cycles/${cycle.id}/`),
+                dates,
+                `set the dates of ${name}`,
+              );
+            }
           }
           if (!ctx.c.dryRun) emit(ctx, cycle, () => `[ok] created cycle ${name} (${cycle?.id})`);
           return;
         }
-        if (ids.length) await changeCycleItems(ctx, project, cycle, { add: ids }, true);
+        if (ids.length) await changeCycleItems(ctx, project, cycle, { add: ids }, Boolean(o["allow-ended"]));
+        // An undated cycle (e.g. left by a run cut short) takes the given dates; a dated one keeps its own.
+        const given = Object.fromEntries(Object.entries(dates).filter(([, v]) => v !== undefined));
+        if (Object.keys(given).length) {
+          if (!cycle.start_date && !cycle.end_date) {
+            await ctx.c.write(
+              "PATCH",
+              ctx.c.ws(`projects/${project.id}/cycles/${cycle.id}/`),
+              given,
+              `set the dates of ${cycle.name}`,
+            );
+          } else if (Object.entries(given).some(([k, v]) => Date.parse(String(v)) !== Date.parse(String(cycle[k])))) {
+            ctx.log(`[warn] cycle ${cycle.name} keeps its dates; change them with: cycles update`);
+          }
+        }
       },
     },
     update: {
@@ -1626,9 +2882,12 @@ export function mainHelp() {
     "Global options:",
     ...optionLines(GLOBAL_OPTS),
     "",
-    "Environment: PLANE_API_KEY (or PLANE_TOKEN), PLANE_WORKSPACE_SLUG, PLANE_API_URL (default https://api.plane.so).",
+    "Environment: PLANE_API_KEY (or PLANE_TOKEN), PLANE_WORKSPACE_SLUG, PLANE_API_URL (default https://api.plane.so),",
+    "PLANE_AGENT_NAME (default --agent for the agent commands).",
     "Projects are given by identifier (ENG), name or id; work items by PROJ-123; states, labels, cycles and",
     "modules by name or id. Run any command with --help for its options.",
+    "Exit codes: 0 ok, 1 API error, 2 usage error, 3 nothing to do (agent next/claim: no ready work item, or",
+    "another agent holds the claim).",
   );
   return lines.join("\n");
 }
@@ -1743,9 +3002,14 @@ export async function main(argv, io = {}) {
       args: positionals,
       opts: own,
       globals,
+      env,
     });
     return 0;
   } catch (e) {
+    if (e instanceof NothingToDo) {
+      err(`nothing to do: ${e.message}`);
+      return 3;
+    }
     if (e instanceof UsageError) {
       err(`error: ${e.message}`);
       return 2;
@@ -1769,6 +3033,11 @@ function isMain() {
 }
 
 if (isMain()) {
+  // `plane ... | head` closes stdout early: exit quietly instead of crashing on EPIPE.
+  process.stdout.on("error", (e) => {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === "EPIPE") process.exit(process.exitCode ?? 0);
+    throw e;
+  });
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

@@ -32,6 +32,9 @@ jobs:
           set -euo pipefail
           node skills/plane/scripts/plane.mjs --help >/dev/null
           node skills/plane/scripts/plane.mjs items create --help >/dev/null
+          for cmd in next claim log done release status plan; do
+            node skills/plane/scripts/plane.mjs agent "$cmd" --help >/dev/null
+          done
           test "$(node skills/plane/scripts/plane.mjs --version)" = "$(node -p 'require("./package.json").version')"
           # A usage error exits 2 without touching the network.
           set +e; node skills/plane/scripts/plane.mjs items get; code=$?; set -e

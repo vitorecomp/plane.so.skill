@@ -1,11 +1,15 @@
 {
   "name": "plane-so-skill",
   "version": "0.1.1",
-  "description": "Plane (plane.so) from the command line and as an agent skill: projects, work items, cycles, modules, comments. Zero dependencies; runs with bunx or npx.",
+  "description": "Run AI coding agents off a Plane (plane.so) board: race-safe claims, dependencies, plans, progress and results on the work item. Plus a complete Plane CLI. Zero dependencies; runs with npx or bunx.",
   "keywords": [
     "plane",
     "plane.so",
     "project-management",
+    "ai-agents",
+    "coding-agents",
+    "agent-orchestration",
+    "task-queue",
     "cli",
     "agent-skill",
     "claude-code",
@@ -26,9 +30,11 @@
   "exports": "./skills/plane/scripts/plane.mjs",
   "files": [
     "skills/",
+    "agents/",
     ".claude-plugin/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=20"

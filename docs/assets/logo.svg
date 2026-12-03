@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="plane-so-skill">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f7cff"/>
+      <stop offset="1" stop-color="#8b5cf6"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <path d="M100 28 L28 58 L56 69 Z" fill="#ffffff"/>
+  <path d="M100 28 L56 69 L67 98 Z" fill="#ffffff" fill-opacity="0.78"/>
+  <path d="M56 69 L60 86 L66 76 Z" fill="#ffffff" fill-opacity="0.55"/>
+  <circle cx="23" cy="104" r="5" fill="#ffffff" fill-opacity="0.95"/>
+  <circle cx="35" cy="95" r="3.8" fill="#ffffff" fill-opacity="0.75"/>
+  <circle cx="45" cy="87" r="2.6" fill="#ffffff" fill-opacity="0.55"/>
+</svg>

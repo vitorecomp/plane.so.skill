@@ -9,7 +9,7 @@
     {
       "name": "plane-so",
       "source": "./",
-      "description": "Plane (plane.so) project management: projects, work items, cycles, modules, states, labels and comments."
+      "description": "Plane (plane.so) as the work queue for Claude Code agents, plus full Plane project management."
     }
   ]
 }

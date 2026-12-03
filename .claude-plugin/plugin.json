@@ -2,7 +2,7 @@
   "name": "plane-so",
   "displayName": "Plane",
   "version": "0.1.1",
-  "description": "Plane (plane.so) project management from Claude Code: projects, work items, cycles, modules, states, labels and comments through the Plane REST API v2.",
+  "description": "Run Claude Code agents off a Plane (plane.so) board: take the next ready work item, claim it race-free, report progress and results on it, plan goals into work items with dependencies. Plus full Plane project management: projects, work items, cycles, modules, comments.",
   "author": {
     "name": "Vitor de Araujo",
     "url": "https://github.com/vitorecomp"
@@ -10,5 +10,5 @@
   "homepage": "https://github.com/vitorecomp/plane.so.skill#readme",
   "repository": "https://github.com/vitorecomp/plane.so.skill",
   "license": "MIT",
-  "keywords": ["plane", "plane.so", "project-management", "work-items", "sprints"]
+  "keywords": ["plane", "plane.so", "project-management", "agents", "task-queue", "work-items", "sprints"]
 }

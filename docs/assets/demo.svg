@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 578" width="860" height="578" role="img" aria-label="A coding agent takes the next Plane work item, finishes it with a pull request link, and moves on to the next unblocked one">
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 14px; white-space: pre; }
+    .w { fill: #e6edf3; } .d { fill: #8b949e; } .g { fill: #3fb950; } .c { fill: #79c0ff; }
+    .p { fill: #d2a8ff; } .y { fill: #e3b341; } .b { font-weight: 700; }
+    .l { animation: in 0.3s ease-out both; }
+    @keyframes in { from { opacity: 0; } to { opacity: 1; } }
+    .cursor { animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+  </style>
+  <rect x="0.5" y="0.5" width="859" height="577" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <circle cx="24" cy="22" r="6" fill="#ff5f57"/><circle cx="44" cy="22" r="6" fill="#febc2e"/><circle cx="64" cy="22" r="6" fill="#28c840"/>
+  <text x="430" y="27" text-anchor="middle" class="d" style="font-size:12px">claude-1 — ~/acme/web</text>
+  <line x1="0" y1="42" x2="860" y2="42" stroke="#21262d"/>
+  <text x="24" y="66" xml:space="preserve" class="l" style="animation-delay:0.90s"><tspan class="g">$ </tspan><tspan class="w">npx plane-so-skill agent next ENG </tspan><tspan class="p">--label agent --claim --agent claude-1</tspan></text>
+  <text x="24" y="88" xml:space="preserve" class="l" style="animation-delay:1.02s"><tspan class="g">[ok] </tspan><tspan class="w">claude-1 claimed </tspan><tspan class="c">ENG-42</tspan></text>
+  <text x="24" y="110" xml:space="preserve" class="l" style="animation-delay:1.14s"><tspan class="b c">ENG-42</tspan><tspan class="b w">  Fix login redirect loop</tspan></text>
+  <text x="24" y="132" xml:space="preserve" class="l" style="animation-delay:1.26s"><tspan class="d">state: In Progress   priority: high   id: 9c1f0b3d-6d2e-4c9a-8b41-2f7e5a0d6c88</tspan></text>
+  <text x="24" y="154" xml:space="preserve" class="l" style="animation-delay:1.38s"><tspan class="d">assignees: Ada</tspan></text>
+  <text x="24" y="176" xml:space="preserve" class="l" style="animation-delay:1.50s"><tspan class="d">labels: agent, bug</tspan></text>
+  <text x="24" y="220" xml:space="preserve" class="l" style="animation-delay:1.77s"><tspan class="w">Users who sign in from /settings land back on /login.</tspan></text>
+  <text x="24" y="242" xml:space="preserve" class="l" style="animation-delay:1.89s"><tspan class="w">Acceptance criteria:</tspan></text>
+  <text x="24" y="264" xml:space="preserve" class="l" style="animation-delay:2.01s"><tspan class="w">- they return to the page they came from</tspan></text>
+  <text x="24" y="286" xml:space="preserve" class="l" style="animation-delay:2.13s"><tspan class="w">- an e2e test covers it</tspan></text>
+  <text x="24" y="330" xml:space="preserve" class="l" style="animation-delay:2.40s"><tspan class="d">--- Ada 2026-12-02</tspan></text>
+  <text x="24" y="352" xml:space="preserve" class="l" style="animation-delay:2.52s"><tspan class="w">🤖 claude-1 is working on this.</tspan></text>
+  <text x="24" y="396" xml:space="preserve" class="l" style="animation-delay:3.49s"><tspan class="g">$ </tspan><tspan class="w">npx plane-so-skill agent done ENG-42 </tspan><tspan class="p">--text &quot;Fixed; e2e test added&quot; \</tspan></text>
+  <text x="24" y="418" xml:space="preserve" class="l" style="animation-delay:3.61s"><tspan class="p">    --link https://github.com/acme/web/pull/318 --agent claude-1</tspan></text>
+  <text x="24" y="440" xml:space="preserve" class="l" style="animation-delay:3.73s"><tspan class="g">[ok] </tspan><tspan class="w">ENG-42 is Done</tspan></text>
+  <text x="24" y="484" xml:space="preserve" class="l" style="animation-delay:4.70s"><tspan class="g">$ </tspan><tspan class="w">npx plane-so-skill agent next ENG </tspan><tspan class="p">--label agent --claim --agent claude-1</tspan></text>
+  <text x="24" y="506" xml:space="preserve" class="l" style="animation-delay:4.82s"><tspan class="y">[skip] </tspan><tspan class="w">ENG-43 is blocked by ENG-41</tspan></text>
+  <text x="24" y="528" xml:space="preserve" class="l" style="animation-delay:4.94s"><tspan class="g">[ok] </tspan><tspan class="w">claude-1 claimed </tspan><tspan class="c">ENG-44</tspan></text>
+  <text x="24" y="550" class="l" style="animation-delay:5.46s"><tspan class="g">$ </tspan><tspan class="w cursor">▋</tspan></text>
+</svg>
