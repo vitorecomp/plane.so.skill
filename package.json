@@ -37,7 +37,7 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.mjs",
     "check": "npm run lint && npm run typecheck && npm test"
   },
   "devDependencies": {
