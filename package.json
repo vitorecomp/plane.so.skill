@@ -38,7 +38,9 @@
     "format": "biome check --write .",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test test/*.test.mjs",
-    "check": "npm run lint && npm run typecheck && npm test"
+    "check": "npm run lint && npm run typecheck && npm test",
+    "preversion": "npm run check",
+    "version": "node scripts/sync-version.mjs && git add .claude-plugin/plugin.json skills/plane/scripts/plane.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",

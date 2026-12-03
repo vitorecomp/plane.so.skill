@@ -114,13 +114,19 @@ The tests use a fake `fetch` and never call Plane.
 
 ## Release
 
-1. Bump the version in `package.json`, `.claude-plugin/plugin.json` and `VERSION` in
-   `skills/plane/scripts/plane.mjs` (a test checks that they match).
-2. Commit, then push a tag: `git tag v0.1.1 && git push origin v0.1.1` (or publish a GitHub release).
-3. [`publish.yml`](.github/workflows/publish.yml) runs the checks and publishes to npm with provenance. It
-   authenticates with npm trusted publishing (configure it on npmjs.com: package settings, Trusted
-   publishing, GitHub Actions, repository `vitorecomp/plane.so.skill`, workflow `publish.yml`), or with an
-   `NPM_TOKEN` repository secret. A version already on npm is skipped.
+```bash
+npm version patch        # or minor / major
+git push --follow-tags
+```
+
+1. `npm version` runs `npm run check`, bumps `package.json`, then
+   [`scripts/sync-version.mjs`](scripts/sync-version.mjs) copies the version into
+   `.claude-plugin/plugin.json` and `VERSION` in `skills/plane/scripts/plane.mjs` (a test checks that they
+   match). It commits everything as `chore(release): vX.Y.Z` and creates the `vX.Y.Z` tag.
+2. Pushing the tag runs [`publish.yml`](.github/workflows/publish.yml), which runs the checks again and
+   publishes to npm with provenance. It authenticates with npm trusted publishing (package settings on
+   npmjs.com, Trusted Publisher, GitHub Actions, repository `vitorecomp/plane.so.skill`, workflow
+   `publish.yml`), so no token is stored in GitHub. A version already on npm is skipped.
 
 ## License
 
