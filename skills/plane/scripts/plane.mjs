@@ -26,7 +26,7 @@ import { basename, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.2.0";
+export const VERSION = "1.0.0";
 export const DEFAULT_API_URL = "https://api.plane.so";
 const USER_AGENT = `plane-so-skill/${VERSION}`;
 const MAX_ATTEMPTS = 6;
