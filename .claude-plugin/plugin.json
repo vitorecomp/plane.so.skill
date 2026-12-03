@@ -1,7 +1,7 @@
 {
   "name": "plane-so",
   "displayName": "Plane",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Run Claude Code agents off a Plane (plane.so) board: take the next ready work item, claim it race-free, report progress and results on it, plan goals into work items with dependencies. Plus full Plane project management: projects, work items, cycles, modules, comments.",
   "author": {
     "name": "Vitor de Araujo",
