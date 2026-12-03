@@ -1,7 +1,7 @@
 {
   "name": "plane-so-skill",
   "version": "0.2.0",
-  "description": "Run AI coding agents off a Plane (plane.so) board: race-safe claims, dependencies, plans, progress and results on the work item. Plus a complete Plane CLI. Zero dependencies; runs with npx or bunx.",
+  "description": "Run AI coding agents off a Plane (plane.so) board: download a project's work items and implement them, with race-safe claims, dependencies, plans, progress and results on the work item. Plus a complete Plane CLI. Zero dependencies; runs with npx or bunx.",
   "keywords": [
     "plane",
     "plane.so",

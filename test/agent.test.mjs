@@ -1,7 +1,7 @@
 // @ts-check
 // The agent workflow against an in-memory Plane: queue ranking, race-safe claims, done/release, plans.
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -20,6 +20,8 @@ import {
   parseTokens,
   readyQueue,
   slug,
+  taskMarkdown,
+  workOrder,
 } from "../skills/plane/scripts/plane.mjs";
 
 const WS = "/api/v2/workspaces/acme";
@@ -144,6 +146,13 @@ function fakePlane() {
       out.assignees = item.assignee_ids.map((/** @type {string} */ a) =>
         a === ME.id ? ME : { id: a, display_name: "other", email: "o@example.com" },
       );
+    }
+    if (expand.includes("labels")) out.labels = db.labels.filter((l) => item.label_ids.includes(l.id));
+    if (expand.includes("cycle")) out.cycle = db.cycles.find((c) => c.id === item.cycle_id) ?? null;
+    if (expand.includes("modules")) out.modules = db.modules.filter((m) => item.module_ids.includes(m.id));
+    if (expand.includes("parent") && item.parent_id) {
+      const parent = db.items.find((i) => i.id === item.parent_id);
+      out.parent = { id: parent.id, name: parent.name, sequence_id: parent.sequence_id };
     }
     return out;
   };
@@ -912,5 +921,153 @@ describe("more fixes", () => {
 
   it("htmlToText keeps out-of-range numeric entities instead of crashing", () => {
     assert.equal(htmlToText("<p>&#99999999; &#0; ok</p>"), "&#99999999; &#0; ok");
+  });
+});
+
+describe("agent pull", () => {
+  /** @param {string} name */
+  const marker = (name) => ({ external_source: MARKER_SOURCE, external_id: `${name}:abcd1234:claude-1` });
+
+  it("workOrder puts each work item after its blockers, and work waiting on outside work last", () => {
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map((id) => ({ id }));
+    const blockers = new Map([
+      ["a", [b]], // a waits on b, later in the queue
+      ["c", [{ id: "elsewhere" }]], // c waits on work outside the set
+      ["d", [e]],
+      ["e", [d]], // d and e block each other
+    ]);
+    assert.deepEqual(
+      workOrder([a, b, c, d, e], blockers).map((i) => i.id),
+      ["b", "a", "c", "d", "e"],
+    );
+    assert.deepEqual(
+      workOrder([a, b], new Map()).map((i) => i.id),
+      ["a", "b"],
+      "queue order without dependencies",
+    );
+  });
+
+  it("taskMarkdown writes the brief, the facts, people's comments and agent notes, and how to report", () => {
+    const md = taskMarkdown(
+      {
+        identifier: "ENG-7",
+        name: "Fix login",
+        priority: "high",
+        state: { name: "Todo" },
+        labels: [{ name: "bug" }, { name: "agent" }],
+        target_date: "2026-12-20",
+        parent: { id: "p", name: "Auth v2", sequence_id: 3 },
+        description_html: '<h2>Acceptance</h2><ul><li data-checked="false">redirect works</li></ul>',
+      },
+      [
+        { actor: { display_name: "ana" }, created_at: "2026-12-01T10:00:00Z", comment_html: "<p>Use the new router.</p>" },
+        { ...marker("claim"), comment_html: "<p>claimed</p>" },
+        { ...marker("log"), actor: { display_name: "me" }, created_at: "2026-12-02T10:00:00Z", comment_html: "<p>tried X</p>" },
+        { ...marker("release"), comment_html: "<p>released</p>" },
+      ],
+      [{ identifier: "ENG-5", state: { name: "In Progress" } }],
+    );
+    assert.match(md, /^# ENG-7: Fix login\n/);
+    assert.match(md, /\*\*State:\*\* Todo · \*\*Priority:\*\* high/);
+    assert.match(md, /\*\*Labels:\*\* bug, agent/);
+    assert.match(md, /\*\*Dates:\*\* \? -> 2026-12-20/);
+    assert.match(md, /\*\*Parent:\*\* ENG-3 Auth v2/);
+    assert.match(md, /\*\*Blocked by:\*\* ENG-5 \(In Progress\)/);
+    assert.match(md, /## Acceptance\n- \[ \] redirect works/);
+    assert.match(md, /\*\*ana\*\*, 2026-12-01\n\nUse the new router\./);
+    assert.match(md, /tried X/, "agent notes stay: they say what was tried");
+    assert.doesNotMatch(md, /claimed|released/, "claim markers are bookkeeping");
+    assert.match(md, /agent claim ENG-7/);
+    assert.equal(taskMarkdown({ identifier: "ENG-1", name: "x" }, []).includes("_No description._"), true);
+  });
+
+  it("downloads the ready work items in work order, an index, and a folder that keeps itself out of git", async () => {
+    const p = fakePlane();
+    const api = p.addItem({ name: "Token endpoints", priority: "urgent", label_ids: ["l-agent"], cycle_id: "c-1" });
+    const schema = p.addItem({ name: "Tokens | table", priority: "low", description_html: "<p>Add the table.</p>" });
+    p.db.deps[api.id] = { blocked_by: [schema.id], blocking: [] };
+    p.addItem({ name: "doing", state_id: "s-doing" });
+    p.addItem({ name: "later", state_id: "s-backlog" });
+    p.db.comments.push({
+      id: "cm-x",
+      work_item_id: api.id,
+      actor: { display_name: "ana" },
+      created_at: "2026-12-01T09:00:00Z",
+      comment_html: "<p>Rate limit it.</p>",
+    });
+    const dir = join(mkdtempSync(join(tmpdir(), "plane-pull-")), "tasks");
+
+    const res = await p.run(["agent", "pull", "ENG", "--dir", dir]);
+    assert.equal(res.code, 0, res.err);
+    assert.deepEqual(p.writes(), [], "reading only: nothing is claimed");
+    assert.deepEqual(readdirSync(dir).sort(), [".gitignore", "ENG-1.md", "ENG-2.md", "README.md"]);
+    assert.match(readFileSync(join(dir, ".gitignore"), "utf8"), /^\*$/m);
+    const index = readFileSync(join(dir, "README.md"), "utf8");
+    assert.ok(index.indexOf("[ENG-2]") < index.indexOf("[ENG-1]"), "the blocker comes first despite its priority");
+    assert.match(index, /\| 2 \| \[ENG-1\]\(ENG-1\.md\) \| urgent \| {2}\| ENG-2 \| Token endpoints \|/);
+    assert.match(index, /Tokens \\\| table/, "pipes in titles are escaped");
+    const brief = readFileSync(join(dir, "ENG-1.md"), "utf8");
+    assert.match(brief, /\*\*Blocked by:\*\* ENG-2 \(Todo\)/);
+    assert.match(brief, /\*\*Labels:\*\* agent/);
+    assert.match(brief, /\*\*Cycle:\*\* Sprint 1/);
+    assert.match(brief, /Rate limit it\./);
+    assert.match(readFileSync(join(dir, "ENG-2.md"), "utf8"), /Add the table\./);
+    assert.match(res.out, /\[ok\] wrote 2 brief\(s\)/);
+
+    // Download again after ENG-2 is done: its brief goes, other files stay.
+    writeFileSync(join(dir, "notes.txt"), "mine");
+    schema.state_id = "s-done";
+    const again = await p.run(["agent", "pull", "ENG", "--dir", dir, "--json"]);
+    assert.equal(again.code, 0, again.err);
+    assert.deepEqual(readdirSync(dir).sort(), [".gitignore", "ENG-1.md", "README.md", "notes.txt"]);
+    assert.deepEqual(
+      JSON.parse(again.out).items.map((/** @type {any} */ r) => r.identifier),
+      ["ENG-1"],
+    );
+    assert.doesNotMatch(readFileSync(join(dir, "ENG-1.md"), "utf8"), /Blocked by/, "a completed blocker is not listed");
+  });
+
+  it("--ready-only leaves blocked work out, --limit caps it, --dry-run writes nothing, and exit 3 when empty", async () => {
+    const p = fakePlane();
+    const blocker = p.addItem({ name: "blocker", state_id: "s-doing" });
+    const blocked = p.addItem({ name: "blocked", priority: "urgent" });
+    p.db.deps[blocked.id] = { blocked_by: [blocker.id], blocking: [] };
+    p.addItem({ name: "free a", priority: "high" });
+    p.addItem({ name: "free b", priority: "low" });
+    const dir = join(mkdtempSync(join(tmpdir(), "plane-pull-")), "tasks");
+
+    const ready = await p.run(["agent", "pull", "ENG", "--dir", dir, "--ready-only", "--limit", "1", "--json"]);
+    assert.equal(ready.code, 0, ready.err);
+    assert.deepEqual(
+      JSON.parse(ready.out).items.map((/** @type {any} */ r) => r.identifier),
+      ["ENG-3"],
+    );
+
+    const dry = await p.run(["agent", "pull", "ENG", "--dir", join(dir, "dry"), "--dry-run"]);
+    assert.equal(dry.code, 0, dry.err);
+    assert.equal(existsSync(join(dir, "dry")), false);
+    assert.match(dry.err, /\[dry-run\] write .*ENG-2\.md/);
+    assert.match(dry.out, /would write 3 brief/);
+
+    const foreign = mkdtempSync(join(tmpdir(), "plane-pull-"));
+    writeFileSync(join(foreign, "README.md"), "my project");
+    const refused = await p.run(["agent", "pull", "ENG", "--dir", foreign]);
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, /has files of its own/);
+    assert.deepEqual(readdirSync(foreign), ["README.md"], "a folder it did not create is left alone");
+    assert.equal(readFileSync(join(foreign, "README.md"), "utf8"), "my project");
+
+    const none = await p.run(["agent", "pull", "ENG", "--dir", dir, "--label", "agent"]);
+    assert.equal(none.code, 3);
+    assert.match(none.err, /no work item to download in ENG/);
+  });
+
+  it("htmlToText keeps links, headings and checklists", () => {
+    assert.equal(
+      htmlToText(
+        '<h3>Notes</h3><p>See <a href="https://x.example/a">the spec</a> and <a href="https://x.example/b">https://x.example/b</a></p><ul><li data-checked="true">done</li><li data-checked="false">todo</li></ul>',
+      ),
+      "### Notes\nSee the spec (https://x.example/a) and https://x.example/b\n- [x] done\n- [ ] todo",
+    );
   });
 });

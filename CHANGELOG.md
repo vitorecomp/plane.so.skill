@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.0
+
+### plane-work: implement a project's work items
+
+- New `plane-work` skill (`/plane-so:plane-work ENG`): downloads the ready work items, then claims,
+  implements, verifies and reports each one on Plane until none is ready. Each work item gets its own
+  branch (stacked on an unmerged blocker it depends on). The run stops when two work items in a row fail
+  for the same cause, and ends with a report. `--max`, `--pr`, `--review` and the queue scope options
+  (`--label`, `--cycle`, `--module`) shape the run; `--parallel N` dispatches `plane-worker` subagents in
+  worktrees.
+- New `agent pull <project>`: writes the ready work items as Markdown briefs (facts, description, people's
+  comments and agent notes, blockers) to `.plane/<PROJECT>/` in work order, blockers first, with an index.
+  The folder keeps itself out of git, briefs of work items that left the queue are removed, and a folder
+  it did not create is never written to. It takes
+  the `agent next` scope options, plus `--dir`, `--limit` and `--ready-only`, and only reads from Plane.
+- The `plane-worker` agent starts from the branch it is given and opens a pull request only when asked.
+- Descriptions and comments keep links (`text (url)`), headings and checklist state (`- [x]`) when shown
+  as text.
+- The `plane` skill now covers single work items, planning and the board; the full loop lives in
+  `plane-work`.
+
+1.0 marks the CLI commands, their options, exit codes and the claim protocol as stable: breaking changes
+to them now need a major version.
+
 ## 0.2.0
 
 ### Agent workflow

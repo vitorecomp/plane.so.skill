@@ -16,7 +16,7 @@ and report back on the work item, where your team already looks.
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-d97757)](#install)
 [![license](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
-[Quick start](#quick-start) · [The agent loop](#the-agent-loop) · [Plan a project](#plan-a-project-in-one-command) · [Run a fleet](#run-a-fleet-of-agents) · [Full CLI](#the-whole-plane-api-in-your-terminal) · [FAQ](#faq)
+[Quick start](#quick-start) · [Implement a project](#implement-a-whole-project-with-plane-work) · [The agent loop](#the-agent-loop) · [Plan a project](#plan-a-project-in-one-command) · [Run a fleet](#run-a-fleet-of-agents) · [Full CLI](#the-whole-plane-api-in-your-terminal) · [FAQ](#faq)
 
 <br>
 
@@ -33,6 +33,7 @@ plane-so-skill lets agents answer them the same way.
 | | |
 | :--- | :--- |
 | 🗂️ **The board is the plan** | Agents work from work items you can see, reorder and edit. No hidden task list in a chat. |
+| 🛠️ **One command per project** | `/plane-work ENG` downloads the ready work items and implements them one by one: branch, change, tests, done on Plane. |
 | 🔒 **No double work** | Claims are race-safe: when agents ask for work at the same moment, each work item goes to exactly one of them and the rest move on to the next. |
 | 🧭 **Order is respected** | Plane dependencies (`blocked_by`) hold work back until its blockers are done; parents wait for their children. |
 | 💬 **People stay in the loop** | Every claim, progress note and result is a comment on the work item, with the pull request linked. |
@@ -63,9 +64,11 @@ npx -y plane-so-skill agent status ENG
 /plugin install plane-so@plane-so-skill
 ```
 
-Then ask *"work through the ready items in ENG"*, or type `/plane-so:plane work ENG`. Any other agent
-that runs shell commands (Codex, Cursor, Gemini CLI, your own scripts) uses the same commands through
-`npx -y plane-so-skill`, or loads [`skills/plane`](skills/plane) as a skill.
+Then type `/plane-so:plane-work ENG`, or ask *"implement the ready work items in ENG"*. Claude downloads
+the tasks, then claims, implements, verifies and reports each one until none is ready. Any other agent that
+runs shell commands (Codex, Cursor, Gemini CLI, your own scripts) uses the same commands through
+`npx -y plane-so-skill`, or loads [`skills/plane`](skills/plane) and [`skills/plane-work`](skills/plane-work)
+as skills.
 
 ## How it works
 
@@ -78,7 +81,45 @@ flowchart LR
   agent -. "agent release (blocked)" .-> board
 ```
 
+## Implement a whole project with plane-work
+
+The [`plane-work`](skills/plane-work/SKILL.md) skill turns a project's ready work items into commits.
+First it downloads them:
+
+```console
+$ plane-so-skill agent pull ENG
+#  ID      PRIORITY  BLOCKED BY  NAME
+1  ENG-44  high                  Rate-limit the export endpoint
+2  ENG-51  medium                Add the tokens table
+3  ENG-52  urgent    ENG-51      Token endpoints
+4  ENG-47  low                   Tidy up the settings page
+[ok] wrote 4 brief(s) and an index to .plane/ENG/README.md
+```
+
+Each work item becomes a Markdown brief in `.plane/ENG/`: description, acceptance checklist, people's
+comments, labels, dates and blockers. The briefs come in work order (`ENG-51` before the urgent `ENG-52`
+it blocks), and the folder keeps itself out of git. The agent reads them all, so each change fits the
+ones after it. Then, for each work item, it:
+
+1. claims the next ready one with `agent next --claim`, re-checked live;
+2. branches from your current branch, or from the unmerged branch of a blocker it just finished;
+3. implements it, posting milestones to the work item;
+4. runs the checks the brief names (or the project's tests, linters and type checks);
+5. commits and marks it done with a summary, or hands it back with the reason.
+
+It stops when nothing is ready, or when two work items in a row fail for the same reason (a broken build
+should not empty your backlog). At the end it lists every work item it took, with the result and branch.
+
+```text
+/plane-so:plane-work ENG --label agent --max 5     # scope it, cap it
+/plane-so:plane-work ENG --cycle "Sprint 3" --pr   # push and open a pull request per work item
+/plane-so:plane-work ENG --parallel 3              # three plane-worker subagents in worktrees
+/plane-so:plane-work ENG --review "In Review"      # finish in a review state, not Done
+```
+
 ## The agent loop
+
+The commands `plane-work` runs, for your own scripts and other agents:
 
 ```bash
 # 1. Take the best ready work item: unstarted, unblocked, unassigned or yours; by priority, due date, age.
@@ -186,10 +227,10 @@ ENG-47  low                               Tidy up the settings page
 ```
 
 `agent next ENG --count 5` lists what can run in parallel right now. Give every agent its own `--agent`
-name (or `PLANE_AGENT_NAME`) and its own git worktree. In Claude Code the plugin ships a
-[`plane-worker`](agents/plane-worker.md) subagent: the main session lists the ready work items and
-dispatches one worker per work item, and each worker claims, implements, verifies and reports back. When
-a blocker is done, the work waiting on it shows up in the next `agent next`.
+name (or `PLANE_AGENT_NAME`) and its own git worktree. In Claude Code, `/plane-so:plane-work ENG
+--parallel 3` does this for you: the main session dispatches one [`plane-worker`](agents/plane-worker.md)
+subagent per ready work item, and each worker claims, implements, verifies and reports back. When a
+blocker is done, the work waiting on it shows up in the next `agent next`.
 
 ## The whole Plane API in your terminal
 
@@ -207,7 +248,7 @@ plane-so-skill raw GET work-items/ --query search=login --all
 
 | Command | Subcommands |
 | :--- | :--- |
-| `agent` | `next`, `claim`, `log`, `done`, `release`, `status`, `plan` |
+| `agent` | `next`, `pull`, `claim`, `log`, `done`, `release`, `status`, `plan` |
 | `projects` | `list`, `get`, `create`, `update`, `archive`, `delete` |
 | `items` | `list`, `get`, `create`, `upsert`, `update`, `archive`, `delete` |
 | `comments`, `links`, `deps` | `list`, `add`, and `remove` for links and dependencies |
@@ -226,8 +267,8 @@ codes: 0 ok, 1 API error, 2 usage error, 3 nothing to do.
 | | |
 | :--- | :--- |
 | **npm / Bun** | `npx -y plane-so-skill --help`, `bunx plane-so-skill --help`, or `npm i -g plane-so-skill` |
-| **Claude Code plugin** | `/plugin marketplace add vitorecomp/plane.so.skill`, then `/plugin install plane-so@plane-so-skill` (adds the `plane` skill and the `plane-worker` agent) |
-| **Skill folder** | `cp -r skills/plane ~/.claude/skills/plane`, or wherever your agent loads `SKILL.md` skills. It runs its own `scripts/plane.mjs`, so it needs only Node.js 20+ or Bun. |
+| **Claude Code plugin** | `/plugin marketplace add vitorecomp/plane.so.skill`, then `/plugin install plane-so@plane-so-skill` (adds the `plane` and `plane-work` skills and the `plane-worker` agent) |
+| **Skill folders** | `cp -r skills/plane skills/plane-work ~/.claude/skills/`, or wherever your agent loads `SKILL.md` skills. Keep the two side by side: `plane-work` runs `plane/scripts/plane.mjs`, so they need only Node.js 20+ or Bun. |
 
 | Variable | Purpose |
 | :--- | :--- |

@@ -21,8 +21,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -122,8 +122,14 @@ const codePoint = (n, raw) => (n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) 
 export function htmlToText(html) {
   if (!html) return "";
   return html
+    .replace(/<a\b[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) =>
+      text.replace(/<[^>]+>/g, "") === href ? href : `${text} (${href})`,
+    )
     .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<h([1-6])[^>]*>/gi, (_, n) => `${"#".repeat(Number(n))} `)
     .replace(/<\/(p|div|h[1-6]|li|pre|blockquote)>/gi, "\n")
+    .replace(/<li[^>]*data-checked="true"[^>]*>/gi, "- [x] ")
+    .replace(/<li[^>]*data-checked="false"[^>]*>/gi, "- [ ] ")
     .replace(/<li[^>]*>/gi, "- ")
     .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;/g, " ")
@@ -734,6 +740,17 @@ const listComments = (ctx, item, query = {}) =>
   ctx.c.listAll(commentsPath(ctx, item), { expand: "actor", order_by: "created_at", ...query });
 
 /**
+ * The expanded parent of a work item as "ENG-12 Title". The expansion has id, name and sequence_id, and
+ * parents are almost always in the same project.
+ * @param {any} item
+ */
+const parentLabel = (item) => {
+  const prefix = String(item.identifier ?? "").replace(/-\d+$/, "");
+  const key = item.parent.sequence_id != null && prefix ? `${prefix}-${item.parent.sequence_id}` : item.parent.id;
+  return `${key} ${item.parent.name ?? ""}`.trimEnd();
+};
+
+/**
  * A work item (fetched with expand=state,labels,assignees,cycle,modules,parent) as readable text.
  * @param {any} item
  * @param {any[]} [comments]
@@ -745,12 +762,7 @@ export function renderItem(item, comments) {
   if (item.labels?.length) lines.push(`labels: ${item.labels.map((/** @type {any} */ l) => l.name).join(", ")}`);
   if (item.cycle) lines.push(`cycle: ${item.cycle.name}`);
   if (item.modules?.length) lines.push(`modules: ${item.modules.map((/** @type {any} */ m) => m.name).join(", ")}`);
-  if (item.parent) {
-    // The expanded parent has id, name and sequence_id; parents are almost always in the same project.
-    const prefix = String(item.identifier ?? "").replace(/-\d+$/, "");
-    const key = item.parent.sequence_id != null && prefix ? `${prefix}-${item.parent.sequence_id}` : item.parent.id;
-    lines.push(`parent: ${key} ${item.parent.name ?? ""}`.trimEnd());
-  }
+  if (item.parent) lines.push(`parent: ${parentLabel(item)}`);
   if (item.start_date || item.target_date) lines.push(`dates: ${day(item.start_date) || "?"} -> ${day(item.target_date) || "?"}`);
   if (item.completed_at) lines.push(`completed: ${item.completed_at}`);
   const text = htmlToText(item.description_html);
@@ -1368,6 +1380,99 @@ export function parsePlan(raw, fallbackId) {
   };
 }
 
+/**
+ * The order to work through work items: each one after its open blockers within the set, otherwise in
+ * queue order (priority, due date, age). Work items waiting on open work outside the set (or in a
+ * dependency cycle) come last.
+ * @param {any[]} queue work items in queue order
+ * @param {Map<string, any[]>} blockers open blockers per work item id
+ */
+export function workOrder(queue, blockers) {
+  /** @type {Set<string>} */
+  const placed = new Set();
+  /** @type {any[]} */
+  const order = [];
+  const remaining = [...queue];
+  while (remaining.length) {
+    const next = remaining.findIndex((i) => (blockers.get(i.id) ?? []).every((b) => placed.has(b.id)));
+    if (next === -1) return [...order, ...remaining];
+    const [item] = remaining.splice(next, 1);
+    placed.add(item.id);
+    order.push(item);
+  }
+  return order;
+}
+
+/** First line of the .gitignore that marks a folder written by `agent pull`. */
+const PULL_MARK = "# Downloaded by plane-so-skill";
+
+/**
+ * Whether `agent pull` may write into a folder: a new or empty one, or one it wrote before. Anything else
+ * (a repository root, a docs folder) has a README.md and .gitignore of its own to keep.
+ * @param {string} dir
+ */
+function isPullDir(dir) {
+  /** @type {string[]} */
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch (e) {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === "ENOENT") return true;
+    throw e;
+  }
+  if (!entries.length) return true;
+  try {
+    return readFileSync(join(dir, ".gitignore"), "utf8").startsWith(PULL_MARK);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A work item as a Markdown brief for an agent: facts, description, the people's comments (claim markers
+ * left out), and how to claim and report.
+ * @param {any} item a work item fetched with ITEM_EXPAND
+ * @param {any[]} comments
+ * @param {any[]} [blockedBy] open work items blocking it
+ */
+export function taskMarkdown(item, comments, blockedBy = []) {
+  const key = item.identifier;
+  /** @param {any[] | undefined} rows */
+  const names = (rows) => (rows ?? []).map((r) => r.name).join(", ");
+  const facts = [
+    `- **State:** ${itemState(item)} · **Priority:** ${item.priority ?? "none"}`,
+    item.labels?.length ? `- **Labels:** ${names(item.labels)}` : "",
+    item.start_date || item.target_date ? `- **Dates:** ${day(item.start_date) || "?"} -> ${day(item.target_date) || "?"}` : "",
+    item.cycle ? `- **Cycle:** ${item.cycle.name}` : "",
+    item.modules?.length ? `- **Modules:** ${names(item.modules)}` : "",
+    item.parent ? `- **Parent:** ${parentLabel(item)}` : "",
+    blockedBy.length ? `- **Blocked by:** ${blockedBy.map((b) => `${itemKey(b)} (${itemState(b)})`).join(", ")}` : "",
+  ].filter(Boolean);
+  const lines = [
+    `# ${key}: ${item.name}`,
+    "",
+    ...facts,
+    "",
+    "## Brief",
+    "",
+    htmlToText(item.description_html) || "_No description._",
+  ];
+  const said = comments.filter((c) => !["claim", "release", "done"].includes(parseMarker(c)?.kind ?? ""));
+  if (said.length) {
+    lines.push("", "## Comments");
+    for (const c of said)
+      lines.push("", `**${c.actor?.display_name ?? c.actor_id ?? "?"}**, ${day(c.created_at)}`, "", htmlToText(c.comment_html));
+  }
+  lines.push(
+    "",
+    "---",
+    "",
+    `Claim it before starting: \`agent claim ${key}\`. Finish with \`agent done ${key} --link <pull request>\`,`,
+    `or hand it back with \`agent release ${key} --text "<why>"\`.`,
+  );
+  return `${lines.join("\n")}\n`;
+}
+
 /** Options shared by `agent next` and `agent status`. @type {Record<string, OptSpec>} */
 const QUEUE_OPTS = {
   label: { type: "list", desc: "Only work items with all of these labels, e.g. agent" },
@@ -1465,6 +1570,106 @@ export const COMMANDS = {
             ["due", (i) => day(i.target_date)],
             ["name", (i) => i.name],
           ]),
+        );
+      },
+    },
+    pull: {
+      summary: "Download the ready work items as Markdown briefs, in work order (blockers first), for an agent",
+      args: "<project>",
+      minArgs: 1,
+      maxArgs: 1,
+      opts: {
+        ...QUEUE_OPTS,
+        dir: { type: "string", desc: "Folder to write (default: .plane/<PROJECT>); it keeps itself out of git" },
+        limit: { type: "int", desc: "Most work items to download (default 25; 0 = all)" },
+        "ready-only": { type: "boolean", desc: "Leave out work items blocked by open dependencies" },
+      },
+      async run(ctx) {
+        const o = ctx.opts;
+        const project = await ctx.r.project(ctx.args[0]);
+        const open = await openItems(ctx, project);
+        const filter = await queueFilter(ctx, project);
+        const openById = new Map(open.map((i) => [i.id, i]));
+        const limit = o.limit === 0 ? Number.POSITIVE_INFINITY : (o.limit ?? 25);
+        /** @type {Map<string, any[]>} */
+        const blockers = new Map();
+        /** @type {any[]} */
+        const picked = [];
+        for (const item of readyQueue(open, filter)) {
+          if (picked.length >= limit) break;
+          const b = await openBlockers(ctx, item, openById);
+          if (b.length && o["ready-only"]) continue;
+          blockers.set(item.id, b);
+          picked.push(item);
+        }
+        if (!picked.length) throw new NothingToDo(`no work item to download in ${project.identifier}`);
+        const ordered = workOrder(picked, blockers);
+
+        const dir = String(o.dir ?? join(".plane", project.identifier));
+        if (!isPullDir(dir)) {
+          throw new UsageError(
+            `${dir} has files of its own; pass a new or empty --dir (agent pull writes README.md and .gitignore there)`,
+          );
+        }
+        /** @param {string} name @param {string} text */
+        const save = (name, text) => {
+          if (ctx.c.dryRun) ctx.log(`[dry-run] write ${join(dir, name)}`);
+          else writeFileSync(join(dir, name), text);
+        };
+        if (!ctx.c.dryRun) {
+          mkdirSync(dir, { recursive: true });
+          // Briefs of earlier downloads that left the queue (done, claimed) would mislead: remove them.
+          const keep = new Set(ordered.map((i) => `${i.identifier}.md`));
+          const own = new RegExp(`^${project.identifier}-\\d+\\.md$`, "i");
+          for (const f of readdirSync(dir)) if (own.test(f) && !keep.has(f)) unlinkSync(join(dir, f));
+        }
+        save(".gitignore", `${PULL_MARK}: keep these briefs out of git.\n*\n`);
+        /** @type {any[]} */
+        const rows = [];
+        for (const [n, item] of ordered.entries()) {
+          const full = await ctx.c.get(itemPath(ctx, item), { expand: ITEM_EXPAND });
+          const blockedBy = blockers.get(item.id) ?? [];
+          save(`${item.identifier}.md`, taskMarkdown(full, await listComments(ctx, full), blockedBy));
+          rows.push({
+            order: n + 1,
+            identifier: item.identifier,
+            name: item.name,
+            priority: item.priority,
+            due: day(item.target_date),
+            blocked_by: blockedBy.map(itemKey),
+            file: join(dir, `${item.identifier}.md`),
+          });
+        }
+        /** @param {string} v */
+        const cell = (v) => String(v).replace(/\|/g, "\\|");
+        save(
+          "README.md",
+          [
+            `# ${project.identifier}: work to do`,
+            "",
+            `Downloaded ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC by plane-so-skill. Work order: blockers first, then`,
+            "priority, due date and age. Download again for fresh data; this folder keeps itself out of git.",
+            "",
+            "| # | Work item | Priority | Due | Blocked by | Title |",
+            "| :- | :- | :- | :- | :- | :- |",
+            ...rows.map(
+              (r) =>
+                `| ${r.order} | [${r.identifier}](${r.identifier}.md) | ${r.priority} | ${r.due} | ${r.blocked_by.join(", ")} | ${cell(r.name)} |`,
+            ),
+            "",
+          ].join("\n"),
+        );
+        emit(ctx, { project: project.identifier, dir, items: rows }, () =>
+          [
+            table(rows, [
+              ["#", (r) => r.order],
+              ["id", (r) => r.identifier],
+              ["priority", (r) => r.priority],
+              ["blocked by", (r) => r.blocked_by.join(", ")],
+              ["name", (r) => r.name],
+            ]),
+            `${ctx.c.dryRun ? "[dry-run] would write" : "[ok] wrote"} ${rows.length} brief(s) and an index to ${join(dir, "README.md")}`,
+          ].join("\n"),
         );
       },
     },

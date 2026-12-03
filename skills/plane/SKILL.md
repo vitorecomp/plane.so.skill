@@ -3,9 +3,9 @@ name: plane
 description: >-
   Plane (plane.so) project management and agent work queue through a zero-dependency CLI. Use when the user
   mentions Plane, types /plane, or names a work item key like ENG-123; when asked to create, update, triage
-  or organize work items, cycles (sprints), modules or projects; or to work through a Plane project as an
-  agent: take the next task, report progress, finish or hand back work, break a goal into tasks, or
-  coordinate several agents on one board.
+  or organize work items, cycles (sprints), modules or projects; or for agent work on one work item (claim,
+  report progress, finish, hand back), to break a goal into tasks, or to check the board. Implementing a
+  whole project's work items is the plane-work skill.
 argument-hint: "[work <project> | plan <project> <goal> | status <project> | item <PROJ-123> | create <project> <title> | <instruction>]"
 ---
 
@@ -27,37 +27,27 @@ out in full. `plane --help` and `plane <command> <subcommand> --help` list every
 - Exit codes: 0 ok, 1 API error, 2 usage error, 3 nothing to do (no ready work item, or another agent holds
   the claim).
 
-## The agent loop
+## Agent work
 
-Plane is the work queue: people (or a planning agent) write work items, agents take them one at a time and
-report back on the work item, so the board always shows who is doing what. Run this loop when asked to
-work on a Plane project. Use one `--agent` name per agent; it is how Plane tells agents apart (default:
-`$PLANE_AGENT_NAME`, else `agent`).
+Plane is the work queue: agents claim work items, report on them, and finish or hand them back, so the
+board shows who is doing what. **To implement a project's work items, use the `plane-work` skill**: it
+holds the whole loop, sequential or with parallel workers. The commands, for one work item at a time:
 
-1. **Take a work item.** `plane agent next ENG --claim --agent <name>` (add `--label agent`, `--cycle`,
-   `--module` when the user scopes the work). It picks the best ready work item (unstarted, unblocked,
-   unassigned or yours; by priority, due date, age), claims it race-safely, moves it to a started state,
-   assigns it, and prints it with its description and comments. Exit code 3 means nothing is ready: stop
-   and report the reason it prints. Done when you hold a claimed work item.
-2. **Read the brief.** The printed description and comments are the spec. Done when you can state the
-   acceptance criteria; if they are missing or contradictory, go to step 5 instead of guessing.
-3. **Do the work** in the repository. At milestones (a plan settled, tests green, a pull request open),
-   post a note: `plane agent log ENG-42 --text "..."`.
-4. **Finish.** Verify against the acceptance criteria (run the tests), then
-   `plane agent done ENG-42 --text "<what changed, how it was verified>" --link <pull request URL>`.
-   It attaches the links, moves the work item to the first completed state (pass `--state "In Review"`
-   when people review agent work first) and comments the summary. Done when the command exits 0.
-5. **Hand back** what you cannot finish: `plane agent release ENG-42 --text "<what is missing, what you
-   tried>" --label blocked`. It moves to backlog, out of the queue, with the reason on record, so people
-   can unblock it (`--state Todo` instead puts it straight back in the queue for another agent).
+- `plane agent next ENG [--claim]`: the best ready work item (unstarted, unblocked, unassigned or yours;
+  by priority, due date, age). `--claim` takes it and prints its description and comments.
+- `plane agent claim ENG-42`: claim a given work item. The first claim after the last `done`/`release`
+  wins; `--force` takes over a claim left by a crashed agent (check `agent status` first).
+- `plane agent log ENG-42 --text "..."`: a progress note on the work item.
+- `plane agent done ENG-42 --text "<what changed, how it was verified>" --link <pull request URL>`: links,
+  the first completed state (`--state "In Review"` when people review agent work first), the summary.
+- `plane agent release ENG-42 --text "<what is missing>" --label blocked`: back to backlog, out of the
+  queue, with the reason on record (`--state Todo` puts it straight back in the queue).
+- `plane agent pull ENG`: the ready work items as Markdown briefs in `.plane/ENG/`, blockers first.
 
-Continue with step 1 when asked to keep going; report each work item finished or handed back.
+Give each agent its own `--agent` name; it is how Plane tells agents apart (default: `$PLANE_AGENT_NAME`,
+else `agent`).
 
-Claims are comments tagged by the CLI; the first claim after the last `done`/`release` wins, and an agent
-that loses a race withdraws its comment and takes the next work item. `agent claim ENG-42` claims a
-specific work item; `--force` takes over a claim left by a crashed agent (check `agent status` first).
-
-## Planning and coordinating
+## Planning and the board
 
 - **Break a goal into work items:** write a plan file (format: [plan-format.md](plan-format.md)), run
   `plane agent plan ENG --file plan.json --dry-run`, show the user the result, then run it without
@@ -65,18 +55,14 @@ specific work item; `--force` takes over a claim left by a crashed agent (check 
   module; re-running it creates only what is missing.
 - **See the board:** `plane agent status ENG` shows counts by state group, work in progress (stale work
   flagged), and what is up next with its blockers.
-- **Run several agents:** `plane agent next ENG --count 5` lists the work items ready in parallel. Dispatch
-  one subagent per work item (the `plane-worker` agent when the plugin provides it), each with its own
-  `--agent` name and its own git worktree, told to run `plane agent claim <KEY> --agent <name>` and then
-  steps 2-5 of the loop. Re-check `agent status` as they finish; finished blockers unblock more work.
 
 ## `/plane` shorthands
 
 | The user types | Do |
 | :--- | :--- |
 | `/plane` or `/plane projects [filter]` | `plane projects list [--search <filter>]` |
-| `/plane work <project>` | The agent loop on that project |
-| `/plane plan <project> <goal>` | Plan the goal into work items (Planning and coordinating) |
+| `/plane work <project> [options]` | The `plane-work` skill on that project |
+| `/plane plan <project> <goal>` | Plan the goal into work items (Planning and the board) |
 | `/plane status <project>` | `plane agent status <project>` |
 | `/plane item <PROJ-123>` | `plane items get <PROJ-123> --comments` |
 | `/plane create <project> <title>` | `plane items create <project> --name "<title>"` |

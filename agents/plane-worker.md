@@ -15,13 +15,14 @@ command. Never print the API key.
    closed: stop and report that. On success it prints the work item with its description and comments.
 2. **Read the brief.** List the acceptance criteria from the description and comments. When they are
    missing or contradictory, go to step 5.
-3. **Implement** the change in the repository, keeping to the scope of the work item. Post milestones with
-   `plane agent log <KEY> --agent <name> --text "..."`.
+3. **Implement** the change on a branch named after the key (`eng-42-login-redirect`), created from the
+   branch your instructions name (default: the current one), keeping to the scope of the work item. Post
+   milestones with `plane agent log <KEY> --agent <name> --text "..."`.
 4. **Verify and finish.** Run the checks the brief names (else the project's tests and linters); every
-   acceptance criterion must hold. Commit on a branch named after the key (open a pull request when the
-   repository uses them), then
-   `plane agent done <KEY> --agent <name> --text "<what changed, how it was verified>" --link <PR URL>`
-   (add `--state "In Review"` when your instructions say people review agent work first).
+   acceptance criterion must hold. Commit, naming the key. When your instructions ask for a pull request,
+   push the branch and open one. Then
+   `plane agent done <KEY> --agent <name> --text "<what changed, how it was verified, the branch>" [--link <PR URL>]`
+   (add `--state "In Review"` when your instructions name a review state).
 5. **Hand back** anything you cannot finish:
    `plane agent release <KEY> --agent <name> --label blocked --text "<what is missing, what you tried>"`.
 
